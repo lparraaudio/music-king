@@ -1,0 +1,14 @@
+{
+  "name": "music-king",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Music King - juego musical multijugador",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}
+
+
+
+
+
+
