@@ -1,3 +1,8 @@
+
+
+## Despliegue en Cloudflare Workers
+
+La versión para Cloudflare está en la carpeta `cloudflare/` (Worker + Durable Objects). Se despliega desde Cloudflare Workers & Pages conectando este repo, rama `main`, directorio raíz `cloudflare` y comando de despliegue `npx wrangler deploy`. URL pública: https://music-king.lparraaudio.workers.dev
 # Music King 👑 — versión autónoma desplegable
 
 El juego musical de duelos 1 vs 1: el ganador se queda, cada canción vale 3 puntos
