@@ -1,0 +1,28 @@
+# Music King en Cloudflare Workers (plan Free, sin tarjeta).
+# Despliegue: npx wrangler deploy   (o conectar el repo en el dashboard de Cloudflare)
+# La URL resultante será https://music-king.<tu-subdominio>.workers.dev
+
+name = "music-king"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Archivos estáticos (public/): los sirve Cloudflare directamente, sin gastar
+# requests del Worker. Solo /api/* entra al código del Worker.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+not_found_handling = "single-page-application"
+
+# Una sala = un Durable Object (direccionado por su código de 4 letras).
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "MusicKingRoom"
+
+# En el plan Free los Durable Objects deben ser SQLite-backed: por eso
+# new_sqlite_classes (y no new_classes). Esta migración se aplica sola
+# en el primer despliegue; no hay que crear nada a mano en el dashboard.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MusicKingRoom"]

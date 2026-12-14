@@ -1,0 +1,1 @@
+{"description":"Music King - juego musical multijugador (Cloudflare Workers + Durable Objects)","name":"music-king","private":true,"scripts":{"deploy":"wrangler deploy","dev":"wrangler dev","test":"node test/smoke.mjs"},"type":"module","version":"1.0.0","devDependencies":{"wrangler":"^4.173.1"}}
