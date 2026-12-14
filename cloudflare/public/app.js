@@ -1,4 +1,4 @@
-// Music King — cliente (polling cada 1s contra /api/state)
+ // Music King — cliente (polling cada 1s contra /api/state)
 "use strict";
 
 const app = document.getElementById("app");
@@ -39,6 +39,11 @@ async function fetchState() {
     if (rp.ok) state.playerView = await rp.json();
   }
   handleAudio();
+  // Si el usuario está escribiendo en un input (p.  ej.  su  nombre en el lobby),
+  // no re-renderizamos este tick: el innerHTML borraría lo que está escribiendo.
+  // El estado ya quedó actualizado; el siguiente tick sin foco ya pinta.
+  const   ae =   document.activeElement;
+  if   (ae    &&    ae.tagName    ===    "INPUT")   return;
   render();
 }
 
