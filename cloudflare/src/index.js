@@ -103,8 +103,21 @@ export class MusicKingRoom {
       const backup = structuredClone(this.room);
       try {
         const out = fn(this.room, body || {});
+        // Eventos de récords del modo solo que la acción haya dejado en el
+        // outbox: se reenvían al salón global y los récords nuevos implantados
+        // durante la partida se acumulan en room.newRecords (pantalla final).
+        const events = this.room.outbox || [];
+        this.room.outbox = [];
         await this.persist();
         await this.refreshAlarm(false);
+        if (events.length) {
+          const results = await this.reportRecords(events);
+          const fresh = (results || []).filter((r) => r && r.record);
+          if (fresh.length && this.room.mode === "solo") {
+            this.room.newRecords = [...(this.room.newRecords || []), ...fresh];
+            await this.persist();
+          }
+        }
         return json(200, out || { ok: true });
       } catch (e) {
         this.room = backup; // una acción rechazada no deja el estado a medias
@@ -117,6 +130,24 @@ export class MusicKingRoom {
 
   async persist() {
     await this.ctx.storage.put("room", this.room);
+  }
+
+  // Reenvía los eventos de récords al Durable Object global (salón de récords).
+  // Si el salón no responde, la partida no se cae: se devuelve null.
+  async reportRecords(events) {
+    try {
+      const stub = this.env.RECORDS.get(this.env.RECORDS.idFromName("global"));
+      const res = await stub.fetch("https://records/report", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ events }),
+      });
+      if (!res.ok) return null;
+      const j = await res.json();
+      return j.results || null;
+    } catch {
+      return null;
+    }
   }
 
   async refreshAlarm(force) {
@@ -132,9 +163,89 @@ export class MusicKingRoom {
   }
 }
 
+// ---------- Durable Object global: salón de récords del modo solo ----------
+// Una sola instancia ("global") compartida por todas las salas. Guarda tres
+// récords históricos: mejor racha de aciertos seguidos, más aciertos en una
+// partida individual y menor tiempo en llegar a 20 puntos.
+
+export class RecordsHall {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+    this.records = null;
+    this.queue = Promise.resolve(); // mismo mutex por instancia que las salas
+    this.ctx.blockConcurrencyWhile(async () => {
+      this.records = (await this.ctx.storage.get("records")) || {
+        bestStreak: null, // {value, name}
+        mostCorrect: null, // {value, name}
+        fastestTime: null, // {value (ms), name}
+      };
+    });
+  }
+
+  fetch(request) {
+    const run = () => this.handle(request);
+    const result = this.queue.then(run, run);
+    this.queue = result.then(
+      () => {},
+      () => {}
+    );
+    return result;
+  }
+
+  async handle(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/get" && request.method === "GET") {
+      return json(200, this.records);
+    }
+    if (url.pathname === "/report" && request.method === "POST") {
+      const { events } = await request.json();
+      const results = [];
+      for (const ev of events || []) results.push(this.apply(ev));
+      await this.ctx.storage.put("records", this.records);
+      return json(200, { results });
+    }
+    return json(404, { error: "Acción no encontrada" });
+  }
+
+  // Aplica un evento y dice si implantó un récord nuevo (y cuál).
+  apply(ev) {
+    if (!ev || typeof ev !== "object") return null;
+    if (ev.type === "streak") {
+      const value = ev.value | 0;
+      const isRecord = value > 0 && (!this.records.bestStreak || value > this.records.bestStreak.value);
+      if (isRecord) this.records.bestStreak = { value, name: ev.name };
+      return { type: "streak", record: isRecord, value, name: ev.name };
+    }
+    if (ev.type === "game") {
+      const res = { type: "game", record: false, name: ev.name };
+      if (
+        typeof ev.correctTotal === "number" &&
+        ev.correctTotal > 0 &&
+        (!this.records.mostCorrect || ev.correctTotal > this.records.mostCorrect.value)
+      ) {
+        this.records.mostCorrect = { value: ev.correctTotal, name: ev.name };
+        res.record = true;
+        res.mostCorrect = ev.correctTotal;
+      }
+      if (
+        typeof ev.timeMs === "number" &&
+        ev.timeMs > 0 &&
+        (!this.records.fastestTime || ev.timeMs < this.records.fastestTime.value)
+      ) {
+        this.records.fastestTime = { value: ev.timeMs, name: ev.name };
+        res.record = true;
+        res.fastestTime = ev.timeMs;
+      }
+      return res;
+    }
+    return null;
+  }
+}
+
 // ---------- Worker: enruta /api/* al Durable Object de la sala ----------
 
-const POST_ACTIONS = new Set(["join", "hostJoin", "judgeJoin", "setMode", "start", "buzz", "confirm", "closeSong"]);
+const POST_ACTIONS = new Set(["join", "hostJoin", "judgeJoin", "setMode", "setDifficulty", "start", "buzz", "confirm", "closeSong"]);
 
 function roomStub(env, code) {
   return env.ROOMS.get(env.ROOMS.idFromName(code));
@@ -162,6 +273,11 @@ async function createRoom(env) {
 }
 
 async function handleApi(request, env, url) {
+  if (url.pathname === "/api/records" && request.method === "GET") {
+    const stub = env.RECORDS.get(env.RECORDS.idFromName("global"));
+    return stub.fetch("https://records/get", { method: "GET" });
+  }
+
   if (url.pathname === "/api/state" && request.method === "GET") {
     const code = normalizeCode(url.searchParams.get("code"));
     if (!code) return json(404, { error: "Sala no encontrada" });

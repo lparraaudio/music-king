@@ -2,11 +2,33 @@
 // Sin dependencias de Node: la aleatoriedad usa crypto.getRandomValues (Web Crypto,
 // disponible en Cloudflare Workers). El estado de UNA sala vive en su Durable Object;
 // estas funciones operan sobre el objeto `room` en memoria de ese objeto.
+//
+// Modos: "judge" (con juez), "nojudge" (entre dos, sin robo, -1 si aprietas y no
+// aciertas nada) y "solo" (individual contra el reloj: exposición de 10 s por reto,
+// opción múltiple calificada por el servidor, meta 20 puntos con cronómetro total).
+//
+// Batalla (modos de duelo): serie al mejor de 5 canciones — gana quien gane 3
+// canciones; cada canción la gana quien sume más partes (con robos incluidos);
+// canción empatada no cuenta para nadie pero consume una de las 5; si tras 5 van
+// empatados en canciones, hay desempate con canciones extra hasta que alguien gane una.
+//
+// Dificultad (room.difficulty: baja|media|alta, por defecto media): filtra el pool
+// de canciones por tier (baja=1, media=1-2, alta=1-3) y elige la variante de letra
+// (lyricEasy/lyric/lyricHard) y de foto (photoEasy/photo/photoHard).
+//
+// Récords del modo solo: game.js no conoce el Durable Object global de récords;
+// deja eventos en room.outbox ({type:"streak"|"game", ...}) y el DO de la sala los
+// reenvía tras cada acción (ver index.js).
 import SONGS from "./songs.js";
 
 export const WIN_POINTS = 20;
-export const SONGS_PER_DUEL = 3;
+export const BATTLE_SONGS = 5; // serie al mejor de 5
+export const BATTLE_WINS_NEEDED = 3;
 export const PARTS = ["title", "artist", "decade"];
+export const SOLO_EXPOSURE_MS = 10000; // el reto de 10 s lo aplica el cliente
+
+const DIFF_TIERS = { baja: [1], media: [1, 2], alta: [1, 2, 3] };
+const CATEGORIES = ["escucha", "letra", "foto"];
 
 // ---------- aleatoriedad (Web Crypto) ----------
 
@@ -21,6 +43,15 @@ export function randomInt(n) {
     x = buf[0];
   } while (x >= limit);
   return x % n;
+}
+
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
 }
 
 export const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ"; // sin letras ambiguas (igual que el original)
@@ -55,11 +86,19 @@ export function newRoom(code, judgeCode, hostToken) {
     judgeToken: null,
     players: [], // {id, name, token, points}
     phase: "lobby", // lobby | playing | finished
-    mode: "judge", // judge | nojudge
+    mode: "judge", // judge | nojudge | solo
+    difficulty: "media", // baja | media | alta
     kingId: null,
     challengerId: null,
     queue: [], // ids en la banca, en orden
-    duel: null, // {songIndex, suddenDeath, duelPoints:{id:pts}}
+    duel: null, // {songIndex, songsWon:{id:n}, tiebreak, duelPoints:{id:pts}}
+    solo: null, // {songIndex} en modo solo
+    soloStats: {}, // id -> {name, streak, correctTotal} en modo solo
+    startedAt: null, // cuándo empezó la partida (¡A jugar!)
+    finishedAt: null,
+    elapsedMs: null, // tiempo total al terminar
+    newRecords: null, // récords implantados en esta partida (los llena el DO de la sala)
+    outbox: [], // eventos de récords pendientes de reenviar al salón global
     usedSongIds: [],
     round: null,
     winnerId: null,
@@ -72,27 +111,39 @@ function getPlayer(room, id) {
   return room.players.find((p) => p.id === id) || null;
 }
 
+function songPool(room) {
+  const tiers = DIFF_TIERS[room.difficulty] || DIFF_TIERS.media;
+  return SONGS.filter((s) => tiers.includes(s.tier));
+}
+
 function pickSong(room) {
-  const free = SONGS.filter((s) => !room.usedSongIds.includes(s.id));
-  const pool = free.length ? free : SONGS; // si se acaban, se reutiliza el catálogo
-  if (!free.length) room.usedSongIds = [];
-  const song = pool[randomInt(pool.length)];
+  const pool = songPool(room);
+  let free = pool.filter((s) => !room.usedSongIds.includes(s.id));
+  if (!free.length) {
+    // Se acabó el pool de esta dificultad: se recicla solo ese pool.
+    const poolIds = new Set(pool.map((s) => s.id));
+    room.usedSongIds = room.usedSongIds.filter((id) => !poolIds.has(id));
+    free = pool;
+  }
+  const song = free[randomInt(free.length)];
   room.usedSongIds.push(song.id);
   return song;
 }
 
 function startRound(room) {
   const song = pickSong(room);
-  const idx = room.duel.songIndex;
-  const category = room.duel.suddenDeath ? "escucha" : ["escucha", "letra", "foto"][idx] || "escucha";
+  const idx = room.mode === "solo" ? room.solo.songIndex : room.duel.songIndex;
   room.round = {
     songId: song.id,
-    category,
+    category: CATEGORIES[idx % CATEGORIES.length],
     stage: "open", // open | answer | rival | bench | done
     answererId: null,
-    answererRole: null, // duel | rival | bench
+    answererRole: null, // duel | rival | bench | solo
     firstBuzzerId: null,
     awarded: { title: null, artist: null, decade: null },
+    startedAt: Date.now(), // el cliente calcula con esto los 10 s del modo solo
+    options: null, // opción múltiple del modo solo (solo textos)
+    correct: null, // respuestas correctas del modo solo (nunca salen de la sala)
   };
   room.announcement = "";
 }
@@ -100,35 +151,39 @@ function startRound(room) {
 function startDuel(room) {
   room.duel = {
     songIndex: 0,
-    suddenDeath: false,
+    songsWon: { [room.kingId]: 0, [room.challengerId]: 0 },
+    tiebreak: false,
     duelPoints: { [room.kingId]: 0, [room.challengerId]: 0 },
   };
   startRound(room);
 }
 
-function endDuel(room) {
-  const king = room.kingId;
-  const chal = room.challengerId;
-  const kp = room.duel.duelPoints[king] || 0;
-  const cp = room.duel.duelPoints[chal] || 0;
-  if (kp === cp) {
-    if (!room.duel.suddenDeath) {
-      room.duel.suddenDeath = true;
-      startRound(room); // canción de muerte súbita
-      return;
-    }
-    // Empate tras muerte súbita: el retador tumba al rey.
-    room.queue.push(king);
-    room.kingId = chal;
-  } else if (cp > kp) {
-    room.queue.push(king);
-    room.kingId = chal;
-  } else {
-    room.queue.push(chal);
+// Quién ganó LA canción en curso: quien tenga más partes adjudicadas entre los
+// dos duelistas (las partes robadas por la banca no cuentan para ninguno).
+function songWinnerId(room) {
+  const counts = { [room.kingId]: 0, [room.challengerId]: 0 };
+  for (const part of PARTS) {
+    const w = room.round.awarded[part];
+    if (w === room.kingId || w === room.challengerId) counts[w]++;
   }
+  if (counts[room.kingId] === counts[room.challengerId]) return null; // canción empatada
+  return counts[room.kingId] > counts[room.challengerId] ? room.kingId : room.challengerId;
+}
+
+function finishPhase(room) {
+  room.phase = "finished";
+  room.finishedAt = Date.now();
+  room.elapsedMs = room.startedAt ? room.finishedAt - room.startedAt : null;
+  if (room.mode === "solo") reportSoloGame(room);
+}
+
+function endBattle(room, winnerId) {
+  const loserId = winnerId === room.kingId ? room.challengerId : room.kingId;
+  room.queue.push(loserId); // el perdedor va al final de la cola
+  room.kingId = winnerId; // el ganador se queda en la silla
   room.challengerId = room.queue.shift() || null;
   if (room.challengerId == null) {
-    room.phase = "finished";
+    finishPhase(room);
     return;
   }
   startDuel(room);
@@ -136,8 +191,24 @@ function endDuel(room) {
 
 function endSong(room) {
   if (room.phase !== "playing") return;
-  if (room.duel.suddenDeath) return endDuel(room);
-  if (room.duel.songIndex >= SONGS_PER_DUEL - 1) return endDuel(room);
+  if (room.mode === "solo") {
+    room.solo.songIndex++;
+    startRound(room);
+    return;
+  }
+  // Batalla: se anota la canción y se decide si la batalla terminó.
+  const winner = songWinnerId(room);
+  if (winner) room.duel.songsWon[winner] = (room.duel.songsWon[winner] || 0) + 1;
+  const kw = room.duel.songsWon[room.kingId] || 0;
+  const cw = room.duel.songsWon[room.challengerId] || 0;
+  const played = room.duel.songIndex + 1;
+  if (kw >= BATTLE_WINS_NEEDED || cw >= BATTLE_WINS_NEEDED) {
+    return endBattle(room, kw > cw ? room.kingId : room.challengerId);
+  }
+  if (played >= BATTLE_SONGS) {
+    if (kw !== cw) return endBattle(room, kw > cw ? room.kingId : room.challengerId);
+    room.duel.tiebreak = true; // empatados tras 5: canciones extra hasta que alguien gane una
+  }
   room.duel.songIndex++;
   startRound(room);
 }
@@ -146,20 +217,67 @@ function checkWin(room) {
   const w = room.players.find((p) => p.points >= WIN_POINTS);
   if (w) {
     room.winnerId = w.id;
-    room.phase = "finished";
+    finishPhase(room);
     return true;
   }
   return false;
+}
+
+// ---------- modo solo: estadísticas y eventos de récords ----------
+
+function soloStatsFor(room, p) {
+  if (!room.soloStats[p.id]) room.soloStats[p.id] = { name: p.name, streak: 0, correctTotal: 0 };
+  return room.soloStats[p.id];
+}
+
+// Romper la racha en curso: el valor alcanzado se ofrece como candidato a récord.
+function breakStreak(room, p) {
+  const st = soloStatsFor(room, p);
+  if (st.streak > 0) room.outbox.push({ type: "streak", name: p.name, value: st.streak });
+  st.streak = 0;
+}
+
+function reportSoloGame(room) {
+  for (const p of room.players) {
+    const st = room.soloStats[p.id];
+    if (!st) continue;
+    if (st.streak > 0) room.outbox.push({ type: "streak", name: p.name, value: st.streak });
+    room.outbox.push({
+      type: "game",
+      name: p.name,
+      correctTotal: st.correctTotal,
+      timeMs: room.winnerId === p.id ? room.elapsedMs : null,
+    });
+  }
+}
+
+// Opción múltiple del modo solo: 4 textos por parte (la correcta + 3 distractores
+// del mismo catálogo), en orden revuelto. Cuál es la correcta NO sale en options.
+function buildOptions(song) {
+  const others = SONGS.filter((s) => s.id !== song.id);
+  const titles = shuffle([...new Set(others.map((s) => s.title))]);
+  const artists = shuffle([...new Set(others.map((s) => s.artist))]);
+  const correctDecade = decadeLabel(song.decade);
+  const decades = shuffle([...new Set(others.map((s) => decadeLabel(s.decade)))].filter((d) => d !== correctDecade));
+  return {
+    title: shuffle([song.title, ...titles.slice(0, 3)]),
+    artist: shuffle([song.artist, ...artists.slice(0, 3)]),
+    decade: shuffle([correctDecade, ...decades.slice(0, 3)]),
+  };
 }
 
 // ---------- estado sanitizado por rol ----------
 
 function playerStatus(room, p) {
   if (room.phase === "lobby") return "lobby";
+  if (room.mode === "solo") return "solo";
   if (p.id === room.kingId) return "king";
   if (p.id === room.challengerId) return "challenger";
   return "bench";
 }
+
+const lyricOf = (song, diff) => (diff === "baja" ? song.lyricEasy : diff === "alta" ? song.lyricHard : song.lyric);
+const photoOf = (song, diff) => (diff === "baja" ? song.photoEasy : diff === "alta" ? song.photoHard : song.photo);
 
 export function publicState(room, role, requester) {
   const standings = [...room.players]
@@ -176,6 +294,7 @@ export function publicState(room, role, requester) {
     code: room.code,
     phase: room.phase,
     mode: room.mode,
+    difficulty: room.difficulty,
     standings,
     playerCount: room.players.length,
     kingId: room.kingId,
@@ -186,13 +305,20 @@ export function publicState(room, role, requester) {
     }).filter(Boolean),
     announcement: room.announcement,
     winner: room.winnerId ? (getPlayer(room, room.winnerId) || {}).name || null : null,
+    startedAt: room.startedAt,
+    elapsedMs: room.phase === "finished" ? room.elapsedMs : null,
+    newRecords: room.phase === "finished" ? room.newRecords : null,
     duel: room.duel
       ? {
-          songNumber: Math.min(room.duel.songIndex + 1, SONGS_PER_DUEL),
-          suddenDeath: room.duel.suddenDeath,
+          songNumber: room.duel.songIndex + 1,
+          songsWon: room.duel.songsWon,
+          tiebreak: room.duel.tiebreak,
           duelPoints: room.duel.duelPoints,
+          kingName: (getPlayer(room, room.kingId) || {}).name || null,
+          challengerName: (getPlayer(room, room.challengerId) || {}).name || null,
         }
       : null,
+    solo: room.solo ? { songNumber: room.solo.songIndex + 1 } : null,
     round: null,
   };
   if (room.round && room.phase === "playing") {
@@ -203,9 +329,10 @@ export function publicState(room, role, requester) {
       answererId: room.round.answererId,
       answererName: room.round.answererId ? (getPlayer(room, room.round.answererId) || {}).name || null : null,
       awarded: room.round.awarded,
+      startedAt: room.round.startedAt,
     };
-    if (room.round.category === "letra") r.lyric = song.lyric;
-    if (room.round.category === "foto") r.photo = song.photo;
+    if (room.round.category === "letra") r.lyric = lyricOf(song, room.difficulty);
+    if (room.round.category === "foto") r.photo = photoOf(song, room.difficulty);
     // El audio solo lo reproduce la pantalla principal (anfitrión).
     if (role === "host") r.previewUrl = song.previewUrl;
     // Respuestas: SOLO al juez (modo con juez).
@@ -223,6 +350,18 @@ export function publicState(room, role, requester) {
       (requester.id === room.kingId || requester.id === room.challengerId)
     ) {
       r.confirmAnswers = { title: song.title, artist: song.artist, year: song.year, decade: decadeLabel(song.decade) };
+    }
+    // Modo solo: quien apretó el disco recibe las opciones (solo textos, sin
+    // ninguna marca de cuál es la correcta); el servidor califica al confirmar.
+    if (
+      room.mode === "solo" &&
+      role === "player" &&
+      requester &&
+      room.round.stage === "answer" &&
+      requester.id === room.round.answererId &&
+      room.round.options
+    ) {
+      r.options = room.round.options;
     }
     // Al cerrar la canción se revelan las respuestas a todos.
     if (room.round.stage === "done") {
@@ -260,6 +399,40 @@ export function isJudge(room, token) {
 // "Sala no encontrada" si no existía; aquí eso lo garantiza el Durable Object
 // antes de llamar la acción, con el mismo mensaje y el mismo status (400).
 
+// Calificación del modo solo: la máquina califica las elecciones de opción
+// múltiple del propio respondedor. +1 por parte correcta; 0 aciertos = -1.
+function confirmSolo(room, body) {
+  const r = room.round;
+  const answerer = authPlayer(room, body.token);
+  if (!answerer) throw err("No autorizado");
+  if (answerer.id !== r.answererId) throw err("Solo quien respondió puede confirmar sus respuestas");
+  const st = soloStatsFor(room, answerer);
+  const choices = body.choices || {};
+  let scored = 0;
+  for (const part of PARTS) {
+    const ok = Boolean(r.correct) && choices[part] === r.correct[part];
+    if (ok) {
+      r.awarded[part] = answerer.id;
+      answerer.points++;
+      scored++;
+      st.streak++;
+      st.correctTotal++;
+    } else {
+      breakStreak(room, answerer); // una respuesta incorrecta rompe la racha
+    }
+  }
+  if (checkWin(room)) return { confirmed: true, scored };
+  let announcement = "";
+  if (scored === 0) {
+    answerer.points = Math.max(0, answerer.points - 1);
+    announcement = `¡${answerer.name} apretó y no supo! Pierde 1 punto.`;
+  }
+  r.stage = "done";
+  endSong(room);
+  if (announcement) room.announcement = announcement;
+  return { confirmed: true, scored, penalty: scored === 0 };
+}
+
 export const actions = {
   join(room, body) {
     const name = String(body.name || "").trim();
@@ -267,7 +440,7 @@ export const actions = {
     if (room.phase === "finished") throw err("La partida ya terminó");
     const p = { id: room.nextPlayerId++, name, token: makeToken(), points: 0 };
     room.players.push(p);
-    if (room.phase === "playing") room.queue.push(p.id); // entra al final de la cola
+    if (room.phase === "playing" && room.mode !== "solo") room.queue.push(p.id); // entra al final de la cola
     return { playerId: p.id, token: p.token, code: room.code };
   },
 
@@ -277,7 +450,7 @@ export const actions = {
     if (!name) throw err("Falta el nombre");
     const p = { id: room.nextPlayerId++, name, token: makeToken(), points: 0 };
     room.players.push(p);
-    if (room.phase === "playing") room.queue.push(p.id);
+    if (room.phase === "playing" && room.mode !== "solo") room.queue.push(p.id);
     return { playerId: p.id, token: p.token, code: room.code };
   },
 
@@ -289,15 +462,35 @@ export const actions = {
 
   setMode(room, body) {
     if (!isHost(room, body.hostToken)) throw err("No autorizado");
-    if (body.mode !== "judge" && body.mode !== "nojudge") throw err("Modo inválido");
+    if (body.mode !== "judge" && body.mode !== "nojudge" && body.mode !== "solo") throw err("Modo inválido");
     room.mode = body.mode;
     return { mode: room.mode };
+  },
+
+  setDifficulty(room, body) {
+    if (!isHost(room, body.hostToken)) throw err("No autorizado");
+    if (!Object.prototype.hasOwnProperty.call(DIFF_TIERS, body.difficulty)) throw err("Dificultad inválida");
+    room.difficulty = body.difficulty;
+    return { difficulty: room.difficulty };
   },
 
   start(room, body) {
     if (!isHost(room, body.hostToken)) throw err("No autorizado");
     if (room.phase !== "lobby") throw err("La partida ya empezó");
+    room.newRecords = null;
+    room.outbox = [];
+    if (room.mode === "solo") {
+      if (room.players.length < 1) throw err("Se necesita al menos 1 jugador");
+      room.startedAt = Date.now();
+      room.solo = { songIndex: 0 };
+      room.soloStats = {};
+      for (const p of room.players) soloStatsFor(room, p);
+      room.phase = "playing";
+      startRound(room);
+      return { started: true };
+    }
     if (room.players.length < 2) throw err("Se necesitan al menos 2 jugadores");
+    room.startedAt = Date.now();
     // Sorteo aleatorio frente a todos.
     const order = [...room.players];
     for (let i = order.length - 1; i > 0; i--) {
@@ -317,6 +510,19 @@ export const actions = {
     if (!p) throw err("No autorizado");
     if (room.phase !== "playing" || !room.round) throw err("No hay canción en curso");
     const r = room.round;
+    if (room.mode === "solo") {
+      if (r.stage !== "open") throw err("Ahora no se puede tocar el disco");
+      r.firstBuzzerId = p.id;
+      r.answererRole = "solo";
+      r.answererId = p.id;
+      r.stage = "answer";
+      // Se generan las opciones al abrirse la fase de respuesta; las correctas
+      // quedan guardadas solo dentro de la sala.
+      const song = SONGS.find((s) => s.id === r.songId);
+      r.correct = { title: song.title, artist: song.artist, decade: decadeLabel(song.decade) };
+      r.options = buildOptions(song);
+      return { buzzed: true, answererId: p.id };
+    }
     if (r.stage === "open") {
       if (p.id !== room.kingId && p.id !== room.challengerId) throw err("Solo los duelistas pueden tocar el disco ahora");
       r.firstBuzzerId = p.id;
@@ -342,6 +548,8 @@ export const actions = {
     if (r.stage !== "answer") throw err("Nadie está respondiendo");
     const answerer = getPlayer(room, r.answererId);
     if (!answerer) throw err("Jugador no encontrado");
+
+    if (room.mode === "solo") return confirmSolo(room, body);
 
     // Autorización del confirmador.
     if (room.mode === "judge") {
@@ -397,6 +605,10 @@ export const actions = {
   closeSong(room, body) {
     if (!isHost(room, body.token) && !isJudge(room, body.token)) throw err("No autorizado");
     if (room.phase !== "playing" || !room.round) throw err("No hay canción en curso");
+    if (room.mode === "solo" && room.round.stage === "open") {
+      // Canción muerta: se acabaron los 10 s sin que nadie apretara; rompe la racha.
+      for (const p of room.players) breakStreak(room, p);
+    }
     room.round.stage = "done";
     endSong(room);
     return { closed: true };
