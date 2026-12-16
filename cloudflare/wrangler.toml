@@ -20,9 +20,18 @@ not_found_handling = "single-page-application"
 name = "ROOMS"
 class_name = "MusicKingRoom"
 
+# Salón de récords del modo solo = un único Durable Object global.
+[[durable_objects.bindings]]
+name = "RECORDS"
+class_name = "RecordsHall"
+
 # En el plan Free los Durable Objects deben ser SQLite-backed: por eso
 # new_sqlite_classes (y no new_classes). Esta migración se aplica sola
 # en el primer despliegue; no hay que crear nada a mano en el dashboard.
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["MusicKingRoom"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["RecordsHall"]
