@@ -14,7 +14,14 @@
 //
 // Dificultad (room.difficulty: baja|media|alta, por defecto media): filtra el pool
 // de canciones por tier (baja=1, media=1-2, alta=1-3) y elige la variante de letra
-// (lyricEasy/lyric/lyricHard) y de foto (photoEasy/photo/photoHard).
+// (lyricEasy/lyric/lyricHard) y de foto (photoEasy/photo/photoHard). Solo las 19
+// originales de la muestra traen variantes; el resto del catálogo usa lyric/photo
+// normales como respaldo en los tres niveles (ver lyricOf/photoOf).
+//
+// Balance de idiomas en vivo: el archivo del catálogo no es 50/50 (61/39), así
+// que el sorteo alterna el idioma de cada canción (room.nextLang) para mantener
+// la partida mezclada 50% inglés / 50% español que definió Luis. Si el pool de
+// un idioma se agota dentro de la partida, se sigue con el otro.
 //
 // Récords del modo solo: game.js no conoce el Durable Object global de récords;
 // deja eventos en room.outbox ({type:"streak"|"game", ...}) y el DO de la sala los
@@ -100,6 +107,7 @@ export function newRoom(code, judgeCode, hostToken) {
     newRecords: null, // récords implantados en esta partida (los llena el DO de la sala)
     outbox: [], // eventos de récords pendientes de reenviar al salón global
     usedSongIds: [],
+    nextLang: null, // idioma que toca sortear (balance 50/50); null = arranque al azar
     round: null,
     winnerId: null,
     announcement: "",
@@ -125,8 +133,16 @@ function pickSong(room) {
     room.usedSongIds = room.usedSongIds.filter((id) => !poolIds.has(id));
     free = pool;
   }
-  const song = free[randomInt(free.length)];
+  // Balance 50/50: toca el idioma contrario al de la canción anterior (la
+  // primera se decide al azar). Si ese idioma ya no tiene canciones libres en
+  // esta partida, se sigue con el otro (y se seguirá intentando en cada sorteo,
+  // porque nextLang siempre apunta al contrario de la última canción servida).
+  const want = room.nextLang || (randomInt(2) === 0 ? "en" : "es");
+  let candidates = free.filter((s) => s.lang === want);
+  if (!candidates.length) candidates = free;
+  const song = candidates[randomInt(candidates.length)];
   room.usedSongIds.push(song.id);
+  room.nextLang = song.lang === "en" ? "es" : "en";
   return song;
 }
 
@@ -251,18 +267,47 @@ function reportSoloGame(room) {
   }
 }
 
+// Valores distintos por idioma, precomputados UNA vez al cargar el módulo:
+// con un catálogo de 1,000+ canciones, reconstruir estos Sets en cada buzz
+// sería trabajo absurdo por petición. Sirven para los distractores de la
+// opción múltiple, que salen preferentemente del MISMO idioma de la canción
+// en juego (si un idioma no alcanzara, se completa con el resto del catálogo).
+function distinctByLang(get) {
+  const byLang = { en: [], es: [], other: [] };
+  const seen = { en: new Set(), es: new Set(), other: new Set() };
+  for (const s of SONGS) {
+    const bucket = s.lang === "en" || s.lang === "es" ? s.lang : "other";
+    const v = get(s);
+    if (!seen[bucket].has(v)) {
+      seen[bucket].add(v);
+      byLang[bucket].push(v);
+    }
+  }
+  byLang.all = [...new Set([...byLang.en, ...byLang.es, ...byLang.other])];
+  return byLang;
+}
+const TITLE_POOL = distinctByLang((s) => s.title);
+const ARTIST_POOL = distinctByLang((s) => s.artist);
+const DECADE_POOL = distinctByLang((s) => decadeLabel(s.decade));
+
+// 3 distractores distintos del valor correcto, preferentemente del mismo idioma.
+function pickDistractors(pool, correct, lang) {
+  const out = shuffle((pool[lang] || []).filter((v) => v !== correct)).slice(0, 3);
+  if (out.length < 3) {
+    const rest = shuffle(pool.all.filter((v) => v !== correct && !out.includes(v)));
+    out.push(...rest.slice(0, 3 - out.length));
+  }
+  return out;
+}
+
 // Opción múltiple del modo solo: 4 textos por parte (la correcta + 3 distractores
 // del mismo catálogo), en orden revuelto. Cuál es la correcta NO sale en options.
 function buildOptions(song) {
-  const others = SONGS.filter((s) => s.id !== song.id);
-  const titles = shuffle([...new Set(others.map((s) => s.title))]);
-  const artists = shuffle([...new Set(others.map((s) => s.artist))]);
   const correctDecade = decadeLabel(song.decade);
-  const decades = shuffle([...new Set(others.map((s) => decadeLabel(s.decade)))].filter((d) => d !== correctDecade));
   return {
-    title: shuffle([song.title, ...titles.slice(0, 3)]),
-    artist: shuffle([song.artist, ...artists.slice(0, 3)]),
-    decade: shuffle([correctDecade, ...decades.slice(0, 3)]),
+    title: shuffle([song.title, ...pickDistractors(TITLE_POOL, song.title, song.lang)]),
+    artist: shuffle([song.artist, ...pickDistractors(ARTIST_POOL, song.artist, song.lang)]),
+    decade: shuffle([correctDecade, ...pickDistractors(DECADE_POOL, correctDecade, song.lang)]),
   };
 }
 
@@ -276,8 +321,10 @@ function playerStatus(room, p) {
   return "bench";
 }
 
-const lyricOf = (song, diff) => (diff === "baja" ? song.lyricEasy : diff === "alta" ? song.lyricHard : song.lyric);
-const photoOf = (song, diff) => (diff === "baja" ? song.photoEasy : diff === "alta" ? song.photoHard : song.photo);
+// Las variantes solo existen en las 19 originales; en el resto del catálogo se
+// cae a la letra/foto normales en los tres niveles (nunca se sirve undefined).
+const lyricOf = (song, diff) => (diff === "baja" ? song.lyricEasy : diff === "alta" ? song.lyricHard : song.lyric) || song.lyric;
+const photoOf = (song, diff) => (diff === "baja" ? song.photoEasy : diff === "alta" ? song.photoHard : song.photo) || song.photo;
 
 export function publicState(room, role, requester) {
   const standings = [...room.players]
