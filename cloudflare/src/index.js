@@ -10,26 +10,38 @@
 //   dos celulares tocando el disco a la vez no se pisan, y salas distintas no se
 //   bloquean entre sí (un DO global sí serializaría todas las salas juntas).
 // - El estado se guarda en el storage SQLite del DO tras cada acción que muta.
-//   El polling GET /api/state NO escribe: solo lee de memoria (y del storage si el
-//   objeto fue desalojado y despierta de nuevo). Una sala sobrevive reinicios.
-// - Las salas se borran solas 24 h después de la última actividad (alarma del DO),
-//   para que los códigos de 4 letras se reciclen y el storage no crezca sin fin.
+//   El polling GET /api/state normalmente solo lee de memoria (y del storage
+//   si el objeto fue desalojado y despierta de nuevo); la única escritura de
+//   una lectura es la finalización de la partida timed al agotarse los
+//   2 minutos (nota 5), que no puede depender de que el cliente llame nada.
+//   Una sala sobrevive reinicios.
+// - Las salas se borran solas 24 h después de la última actividad (alarma del
+//   DO), para que los códigos de 4 letras se reciclen y el storage no crezca
+//   sin fin. La misma alarma finaliza las partidas timed abandonadas.
 //
-// La API pública es idéntica a la del server.js de Node: mismos endpoints, payloads,
-// respuestas, mensajes de error y códigos HTTP. public/app.js no cambió ni una línea.
+// La API pública conserva los endpoints y payloads del server.js de Node.
 import {
   actions,
   authPlayer,
+  finalizeSoloIfTimeUp,
   isHost,
   isJudge,
   makeCode,
   makeToken,
   newRoom,
   publicState,
+  soloTimeUp,
 } from "./game.js";
 
 const ROOM_TTL_MS = 24 * 60 * 60 * 1000; // la sala se borra tras 24 h sin actividad
 const ALARM_REFRESH_MS = 60 * 60 * 1000; // reprogramar la alarma a lo sumo 1 vez/hora
+// Nota 5: la partida individual (timed) se finaliza del lado del servidor.
+// La alarma despierta poco después de que se acaban los 2 minutos y cierra
+// la partida aunque el cliente haya desaparecido; si en ese momento hay un
+// quiz abierto (que por regla se puede terminar y cuenta), se le da una
+// gracia y la alarma vuelve al cumplirse: pasado ese plazo se cierra sí o sí.
+const SOLO_FINALIZE_DELAY_MS = 1500;
+const SOLO_QUIZ_GRACE_MS = 30000;
 
 function json(status, obj) {
   return new Response(JSON.stringify(obj), {
@@ -47,10 +59,12 @@ export class MusicKingRoom {
     this.ctx = ctx;
     this.env = env;
     this.room = null; // estado en memoria; la copia durable vive en ctx.storage
+    this.ttlAt = 0; // cuándo toca borrar la sala (24 h sin actividad)
     this.lastAlarmRefresh = 0;
     this.queue = Promise.resolve(); // mutex: serializa las peticiones a esta sala
     this.ctx.blockConcurrencyWhile(async () => {
       this.room = (await this.ctx.storage.get("room")) || null;
+      this.ttlAt = (await this.ctx.storage.get("ttlAt")) || 0;
     });
   }
 
@@ -93,6 +107,14 @@ export class MusicKingRoom {
       } else {
         return json(400, { error: "Rol inválido" });
       }
+      // Nota 5 (respaldo): si los 2 minutos ya se acabaron y no hay un quiz
+      // abierto, la partida se finaliza AQUÍ, en la lectura, sin esperar a
+      // que el cliente llame nada: sus récords se escriben igual.
+      if (finalizeSoloIfTimeUp(this.room)) {
+        await this.persist();
+        await this.flushOutbox();
+        await this.scheduleAlarm();
+      }
       return json(200, publicState(this.room, role, requester));
     }
 
@@ -104,21 +126,12 @@ export class MusicKingRoom {
       const backup = structuredClone(this.room);
       try {
         const out = fn(this.room, body || {});
-        // Eventos de récords del modo solo que la acción haya dejado en el
-        // outbox: se reenvían al salón global y los récords nuevos implantados
-        // durante la partida se acumulan en room.newRecords (pantalla final).
-        const events = this.room.outbox || [];
-        this.room.outbox = [];
         await this.persist();
         await this.refreshAlarm(false);
-        if (events.length) {
-          const results = await this.reportRecords(events);
-          const fresh = (results || []).filter((r) => r && r.record);
-          if (fresh.length && this.room.mode === "solo") {
-            this.room.newRecords = [...(this.room.newRecords || []), ...fresh];
-            await this.persist();
-          }
-        }
+        await this.flushOutbox();
+        // Si la acción dejó corriendo una partida timed, la alarma debe
+        // despertar al final de los 2 minutos (nota 5), no en 24 h.
+        await this.scheduleAlarm();
         return json(200, out || { ok: true });
       } catch (e) {
         this.room = backup; // una acción rechazada no deja el estado a medias
@@ -131,6 +144,22 @@ export class MusicKingRoom {
 
   async persist() {
     await this.ctx.storage.put("room", this.room);
+  }
+
+  // Reenvía al salón global los eventos de récords que la partida dejó en
+  // el outbox y acumula en room.newRecords los récords recién implantados
+  // (para la pantalla final). Se usa tras cada acción y en las
+  // finalizaciones del servidor (lectura de estado y alarma).
+  async flushOutbox() {
+    const events = this.room.outbox || [];
+    this.room.outbox = [];
+    if (!events.length) return;
+    const results = await this.reportRecords(events);
+    const fresh = (results || []).filter((r) => r && r.record);
+    if (fresh.length && this.room.mode === "solo") {
+      this.room.newRecords = [...(this.room.newRecords || []), ...fresh];
+      await this.persist();
+    }
   }
 
   // Reenvía los eventos de récords al Durable Object global (salón de récords).
@@ -151,26 +180,67 @@ export class MusicKingRoom {
     }
   }
 
+  // La alarma de la sala despierta en el momento MÁS cercano entre:
+  // (a) el fin de los 2 minutos de una partida timed en curso (+ un respiro),
+  //     para finalizarla del lado del servidor sí o sí (nota 5), y
+  // (b) el borrado de la sala tras 24 h sin actividad (ttlAt).
+  async scheduleAlarm() {
+    if (!this.room) return;
+    const candidates = [];
+    if (this.ttlAt) candidates.push(this.ttlAt);
+    if (this.room.mode === "solo" && this.room.variant !== "marathon" && this.room.phase === "playing" && this.room.startedAt) {
+      candidates.push(this.room.startedAt + (this.room.soloDurationMs || 120000) + SOLO_FINALIZE_DELAY_MS);
+    }
+    if (!candidates.length) return;
+    await this.ctx.storage.setAlarm(Math.min(...candidates));
+  }
+
   async refreshAlarm(force) {
     const now = Date.now();
     if (!force && now - this.lastAlarmRefresh < ALARM_REFRESH_MS) return;
     this.lastAlarmRefresh = now;
-    await this.ctx.storage.setAlarm(now + ROOM_TTL_MS);
+    this.ttlAt = now + ROOM_TTL_MS;
+    await this.ctx.storage.put("ttlAt", this.ttlAt);
+    await this.scheduleAlarm();
   }
 
   async alarm() {
-    this.room = null;
-    await this.ctx.storage.deleteAll();
+    const now = Date.now();
+    if (this.room && soloTimeUp(this.room)) {
+      // Nota 5: se acabaron los 2 minutos. Si hay un quiz abierto, tiene su
+      // gracia (por regla se puede terminar y cuenta): la alarma vuelve al
+      // cumplirse la gracia y entonces cierra sí o sí, haya cliente o no.
+      const endsAt = this.room.startedAt + (this.room.soloDurationMs || 120000);
+      if (this.room.round && this.room.round.stage === "answer" && now < endsAt + SOLO_QUIZ_GRACE_MS) {
+        await this.ctx.storage.setAlarm(endsAt + SOLO_QUIZ_GRACE_MS);
+        return;
+      }
+      if (finalizeSoloIfTimeUp(this.room, true)) {
+        await this.persist();
+        await this.flushOutbox();
+      }
+      await this.scheduleAlarm(); // la siguiente cita es el borrado (24 h)
+      return;
+    }
+    if (!this.room || now >= this.ttlAt - 1000) {
+      this.room = null;
+      await this.ctx.storage.deleteAll();
+      return;
+    }
+    await this.scheduleAlarm(); // alarma temprana o ajena: se reprograma
   }
 }
 
 // ---------- Durable Object global: salón de récords del modo solo ----------
-// Una sola instancia ("global") compartida por todas las salas. Guarda dos
-// récords vigentes: mejor racha de aciertos seguidos y más respuestas
-// correctas en una partida individual (la de 1 minuto). El antiguo récord de
-// "menor tiempo a 20" (fastestTime) quedó obsoleto al cambiar la mecánica del
-// modo: ya no se actualiza ni se usa; si un salón en vivo lo tuviera guardado,
-// simplemente queda ignorado.
+// Una sola instancia ("global") compartida por todas las salas. Guarda tres
+// récords vigentes: mejor racha de aciertos seguidos (compiten el timed y
+// el maratón), más respuestas correctas en una partida individual timed (la
+// de 2 minutos; el récord histórico de 6 de Parra venía de las partidas de
+// 1 minuto y compite en la misma entrada) y más aciertos en un Quiz
+// Maratón (entrada separada). El antiguo récord de "menor tiempo a 20"
+// (fastestTime) quedó obsoleto al cambiar la mecánica del modo: ya no se
+// actualiza ni se usa; si un salón en vivo lo tuviera guardado, simplemente
+// queda ignorado.
 
 export class RecordsHall {
   constructor(ctx, env) {
@@ -182,8 +252,11 @@ export class RecordsHall {
       this.records = (await this.ctx.storage.get("records")) || {
         bestStreak: null, // {value, name}
         mostCorrect: null, // {value, name}
+        mostMarathon: null, // {value, name}
         fastestTime: null, // {value (ms), name}
       };
+      // Salones creados antes del maratón no traen la entrada nueva.
+      if (!("mostMarathon" in this.records)) this.records.mostMarathon = null;
     });
   }
 
@@ -235,13 +308,27 @@ export class RecordsHall {
       // ev.timeMs ya no se procesa: el récord de tiempo a 20 desapareció.
       return res;
     }
+    if (ev.type === "marathonGame") {
+      // Récord propio del Quiz Maratón, separado del de la partida timed.
+      const res = { type: "marathonGame", record: false, name: ev.name };
+      if (
+        typeof ev.correctTotal === "number" &&
+        ev.correctTotal > 0 &&
+        (!this.records.mostMarathon || ev.correctTotal > this.records.mostMarathon.value)
+      ) {
+        this.records.mostMarathon = { value: ev.correctTotal, name: ev.name };
+        res.record = true;
+        res.mostMarathon = ev.correctTotal;
+      }
+      return res;
+    }
     return null;
   }
 }
 
 // ---------- Worker: enruta /api/* al Durable Object de la sala ----------
 
-const POST_ACTIONS = new Set(["join", "hostJoin", "judgeJoin", "setMode", "start", "playAgain", "buzz", "confirm", "closeSong"]);
+const POST_ACTIONS = new Set(["join", "hostJoin", "judgeJoin", "setMode", "start", "playAgain", "buzz", "confirm", "answer", "closeSong"]);
 
 function roomStub(env, code) {
   return env.ROOMS.get(env.ROOMS.idFromName(code));
