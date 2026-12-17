@@ -19,6 +19,22 @@ let quizChoices = {};
 let quizKey = "";
 let soloCloseKey = ""; // clave de la ronda ya cerrada por tiempo (una sola vez)
 const SOLO_MS = 10000;
+// Simplificación de la entrada (2026-12-16): el inicio son 3 botones enormes y
+// las secciones de grupo/juez se despliegan solo al tocarlos.
+let homeSection = null; // null | "group" | "judge"
+let quickPrevia = false; // pantalla previa simple del camino rápido individual
+// Fiabilidad de los clics en pantallas estáticas (p. ej. la final): si el
+// estado que llega del polling es idéntico al ya pintado, no se reconstruye el
+// DOM — reconstruirlo entre la pulsación y el clic se comía el primer toque
+// (el botón «Salir» necesitaba varios clics). Y mientras un dedo/mouse está a
+// media pulsación, tampoco se reconstruye nada.
+let lastStateJson = "";
+let pointerDown = false;
+if (app && typeof app.addEventListener === "function") app.addEventListener("pointerdown", () => { pointerDown = true; });
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("pointerup", () => { pointerDown = false; });
+  window.addEventListener("pointercancel", () => { pointerDown = false; });
+}
 
 function fmtTime(ms) {
   if (ms == null || isNaN(ms)) return "";
@@ -40,6 +56,27 @@ function soloGameUp(st) {
 
 function saveSession() { localStorage.setItem("mk-session", JSON.stringify(session)); }
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+
+// Nombre recordado: se pide una sola vez y pre-llena todos los campos de
+// nombre (unirse, anfitrión que juega, camino rápido). Editable siempre.
+function savedName() { try { return localStorage.getItem("mk-name") || ""; } catch { return ""; } }
+function rememberName(n) { try { if (n) localStorage.setItem("mk-name", n); } catch { /* sin storage */ } }
+
+// Unirse por link: ?sala=XXXX en la URL abre directo la sección de grupo con
+// el código ya puesto.
+const SALA_PARAM = (() => {
+  try {
+    const q = (typeof window !== "undefined" && window.location && window.location.search) || "";
+    const m = /[?&]sala=([A-Za-z0-9]+)/.exec(q);
+    return m ? m[1].toUpperCase() : "";
+  } catch { return ""; }
+})();
+if (SALA_PARAM) homeSection = "group";
+function shareLink() {
+  let base = "";
+  try { if (typeof window !== "undefined" && window.location) base = window.location.origin + window.location.pathname; } catch { /* sin location */ }
+  return base + "?sala=" + (session ? session.code : "");
+}
 
 async function api(path, body) {
   const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
@@ -70,11 +107,22 @@ async function fetchState() {
   // El estado ya quedó actualizado; el siguiente tick sin foco ya pinta.
   const ae = document.activeElement;
   if (ae && ae.tagName === "INPUT") return;
+  // A media pulsación tampoco: reconstruir el DOM entre el pointerdown y el
+  // click se come el toque (el clic cae sobre un nodo que ya no existe).
+  if (pointerDown) return;
+  // Pantalla final: el estado ya no cambia. Si el que llega es idéntico al ya
+  // pintado, no se reconstruye — así los botones («Volver a intentarlo»,
+  // «Salir») responden al primer clic, sin esperar al siguiente tick.
+  let stateJson = "";
+  try { stateJson = JSON.stringify(state); } catch { stateJson = ""; }
+  if (state.phase === "finished" && stateJson && stateJson === lastStateJson) return;
+  lastStateJson = stateJson;
   render();
 }
 
 function startPolling() {
   clearInterval(pollTimer);
+  lastStateJson = "";
   fetchState();
   pollTimer = setInterval(fetchState, 1000);
 }
@@ -233,36 +281,58 @@ function restoreInputs(snap) {
 }
 
 function renderHome(msg) {
+  quickPrevia = false;
   const snap = captureInputs();
   app.innerHTML = `
     <h1>Music <span class="gold">King</span> 👑</h1>
     <p class="sub">El que sepa la canción, que toque su disco.</p>
     ${msg ? `<div class="announce">${esc(msg)}</div>` : ""}
-    <div class="card">
-      <h2>Crear una sala</h2>
-      <p>Eres el anfitrión: tu pantalla es la principal y ahí suena la música.</p>
-      <button id="btn-create">Crear sala</button>
+    <button class="big-btn" id="btn-quick-solo">🎮 Jugar solo</button>
+    <button class="big-btn secondary" id="btn-group">👥 Jugar en grupo</button>
+    <button class="big-btn secondary" id="btn-judge-toggle">⚖️ Soy el juez</button>
+    <div id="home-group" class="${homeSection === "group" ? "" : "hidden"}">
+      <div class="card">
+        <h2>Crear una sala</h2>
+        <p>Eres el anfitrión: tu pantalla es la principal y ahí suena la música.</p>
+        <button id="btn-create">Crear sala</button>
+      </div>
+      <div class="card">
+        <h2>Entrar como jugador</h2>
+        <label>Código de la sala</label>
+        <input id="join-code" maxlength="5" autocomplete="off">
+        <label>Tu nombre</label>
+        <input id="join-name" class="name" maxlength="24" autocomplete="off">
+        <button id="btn-join" class="green">Entrar a jugar</button>
+      </div>
     </div>
-    <div class="card">
-      <h2>Entrar como jugador</h2>
-      <label>Código de la sala</label>
-      <input id="join-code" maxlength="5" autocomplete="off">
-      <label>Tu nombre</label>
-      <input id="join-name" class="name" maxlength="24" autocomplete="off">
-      <button id="btn-join" class="green">Entrar a jugar</button>
-    </div>
-    <div class="card">
-      <h2>Entrar como juez</h2>
-      <label>Código de la sala</label>
-      <input id="judge-room" maxlength="5" autocomplete="off">
-      <label>Código de juez</label>
-      <input id="judge-code" maxlength="5" autocomplete="off">
-      <button id="btn-judge" class="purple">Soy el juez</button>
+    <div id="home-judge" class="${homeSection === "judge" ? "" : "hidden"}">
+      <div class="card">
+        <h2>Entrar como juez</h2>
+        <label>Código de la sala</label>
+        <input id="judge-room" maxlength="5" autocomplete="off">
+        <label>Código de juez</label>
+        <input id="judge-code" maxlength="5" autocomplete="off">
+        <button id="btn-judge" class="purple">Soy el juez</button>
+      </div>
     </div>
     <div class="card" id="records-card">
       <h2>🏆 Récords — Individual</h2>
       <p>Cargando…</p>
     </div>`;
+  // Pre-llenado: el código que traiga el link (?sala=XXXX) y el nombre
+  // recordado. restoreInputs (al final) deja ganar a lo que el usuario ya
+  // hubiera escrito en un render anterior.
+  const jc0 = document.getElementById("join-code");
+  if (jc0 && SALA_PARAM) jc0.value = SALA_PARAM;
+  const jn0 = document.getElementById("join-name");
+  if (jn0) jn0.value = savedName();
+  document.getElementById("btn-quick-solo").onclick = () => {
+    const n = savedName();
+    if (n) startQuickSolo(n);
+    else showQuickNameForm();
+  };
+  document.getElementById("btn-group").onclick = () => { homeSection = homeSection === "group" ? null : "group"; renderHome(); };
+  document.getElementById("btn-judge-toggle").onclick = () => { homeSection = homeSection === "judge" ? null : "judge"; renderHome(); };
   document.getElementById("btn-create").onclick = async () => {
     try {
       const out = await api("/api/create", {});
@@ -276,6 +346,7 @@ function renderHome(msg) {
     if (!code || !name) return alert("Escribe el código de la sala y tu nombre");
     try {
       const out = await api("/api/join", { code, name });
+      rememberName(name);
       session = { role: "player", code: out.code, token: out.token, name };
       saveSession(); startPolling();
     } catch (e) { alert(e.message); }
@@ -292,6 +363,70 @@ function renderHome(msg) {
   };
   loadRecords();
   restoreInputs(snap);
+}
+
+// ---------- camino rápido Individual (dos toques) ----------
+// Crea la sala en cadena: crear → anotar al anfitrión como jugador → modo
+// solo. Con nombre guardado se aterriza en la pantalla previa de un botón.
+async function createSoloRoom(name) {
+  const out = await api("/api/create", {});
+  session = { role: "host", code: out.code, token: out.hostToken, name };
+  const joined = await api("/api/hostJoin", { code: out.code, hostToken: out.hostToken, name });
+  session.playerToken = joined.token;
+  saveSession();
+  await api("/api/setMode", { code: out.code, hostToken: out.hostToken, mode: "solo" });
+}
+async function startQuickSolo(name) {
+  try {
+    await createSoloRoom(name);
+    quickPrevia = true;
+    state = null;
+    startPolling();
+  } catch (e) { alert(e.message); if (session) startPolling(); }
+}
+// Sin nombre guardado, la previa lo pide ahí mismo: un campo y el botón, y
+// ese mismo botón ya arranca la partida (sin pasar por el lobby).
+function showQuickNameForm() {
+  app.innerHTML = `
+    <h1>Music <span class="gold">King</span> 👑</h1>
+    <p class="sub">🎮 Individual — 1 minuto, tú contra el reloj.</p>
+    <div class="card">
+      <label>Tu nombre</label>
+      <input id="quick-name" class="name" maxlength="24" autocomplete="off">
+      <button class="green big-btn" id="btn-quick-go">▶️ ¡A jugar!</button>
+    </div>
+    <p class="center"><button class="linkish" id="btn-quick-back">← Volver</button></p>`;
+  const input = document.getElementById("quick-name");
+  if (input) { input.value = savedName(); try { input.focus(); } catch { /* sin foco */ } }
+  document.getElementById("btn-quick-back").onclick = () => renderHome();
+  document.getElementById("btn-quick-go").onclick = async () => {
+    const name = (input ? input.value : "").trim();
+    if (!name) return alert("Escribe tu nombre");
+    rememberName(name);
+    try {
+      await createSoloRoom(name);
+      await api("/api/start", { code: session.code, hostToken: session.token });
+      startPolling();
+    } catch (e) { alert(e.message); if (session) startPolling(); }
+  };
+}
+// Pantalla previa con nombre guardado: quién juega y UN botón gigante.
+// render() la pinta mientras la sala siga en lobby (ver render).
+function renderPrevia() {
+  const name = (session && session.name) || savedName();
+  app.innerHTML = `
+    <h1>Music <span class="gold">King</span> 👑</h1>
+    <p class="sub">🎮 Individual — 1 minuto, tú contra el reloj.</p>
+    <div class="card center">
+      <p class="instr">Juegas como <b>${esc(name)}</b></p>
+      <button class="green big-btn" id="btn-quick-start">▶️ ¡A jugar!</button>
+    </div>
+    <p class="center"><button class="linkish" id="btn-quick-leave">Salir</button></p>`;
+  document.getElementById("btn-quick-start").onclick = async () => {
+    try { await api("/api/start", { code: session.code, hostToken: session.token }); quickPrevia = false; fetchState(); }
+    catch (e) { alert(e.message); }
+  };
+  document.getElementById("btn-quick-leave").onclick = () => { quickPrevia = false; session = null; saveSession(); clearInterval(pollTimer); audio.pause(); renderHome(); };
 }
 
 // Salón de récords del modo solo (global, vive en el servidor).
@@ -475,6 +610,7 @@ function renderPlayer() {
     html += `<div class="card center"><h2>Ya estás dentro ✅</h2><p>La partida la empieza el anfitrión desde la pantalla principal.</p><p>Jugadores en la sala: <b>${pv.playerCount}</b></p></div>`;
   } else if (pv.phase === "finished") {
     html += pv.mode === "solo" ? finishedSoloHtml(pv) : `<div class="card center"><h2>🏆 Ganó ${esc(pv.winner || "")}</h2></div>`;
+    html += `<div class="card center"><button class="secondary" id="btn-leave">Salir</button></div>`;
   } else {
     // Durante la partida, lo esencial y en grande: la cuenta del minuto (solo),
     // el reto, el disco y los puntos propios.
@@ -499,7 +635,7 @@ function renderPlayer() {
     html += `</div>`;
   }
   if (pv.phase !== "playing") html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(pv.standings)}</div>`;
-  html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
+  if (pv.phase !== "finished") html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
   app.innerHTML = html;
   const leave = document.getElementById("btn-leave");
   if (leave) leave.onclick = () => { session = null; saveSession(); clearInterval(pollTimer); renderHome(); };
@@ -522,7 +658,7 @@ function renderJudge() {
   let html = `<h1>Music <span class="gold">King</span> 👑</h1><p class="sub">Vista del juez ⚖️ · Sala ${esc(st.code)}</p>`;
   if (st.announcement) html += `<div class="announce">${esc(st.announcement)}</div>`;
   if (st.phase === "lobby") html += `<div class="card center"><h2>Sala en espera</h2><p>Jugadores: <b>${st.playerCount}</b>. El anfitrión empieza la partida.</p></div>`;
-  else if (st.phase === "finished") html += `<div class="card center"><h2>🏆 Ganó ${esc(st.winner || "")}</h2></div>`;
+  else if (st.phase === "finished") html += `<div class="card center"><h2>🏆 Ganó ${esc(st.winner || "")}</h2></div><div class="card center"><button class="secondary" id="btn-leave">Salir</button></div>`;
   else {
     html += battleLineHtml(st);
     html += challengeHtml(st.round, false);
@@ -547,7 +683,7 @@ function renderJudge() {
     }
   }
   html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings)}</div>`;
-  html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
+  if (st.phase !== "finished") html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
   app.innerHTML = html;
   const leave = document.getElementById("btn-leave");
   if (leave) leave.onclick = () => { session = null; saveSession(); clearInterval(pollTimer); renderHome(); };
@@ -578,12 +714,8 @@ function renderHost() {
       <button id="btn-mode-solo" class="${st.mode === "solo" ? "" : "secondary"}">Individual ⏱️ (reto de tiempo)</button>
       ${st.mode === "nojudge" ? `<p>Entre dos no hay robo: lo que no sepas se pierde. Y si aprietas y no aciertas nada, <b>pierdes 1 punto</b>.</p>` : ""}
       ${st.mode === "solo" ? `<p>Individual: tienes <b>1 minuto</b> en total. Cada reto (audio, letra o foto) se ve/escucha <b>solo 10 segundos</b>; aprieta el disco a tiempo y responde la opción múltiple (Escucha pregunta 3 cosas; Letra, solo el título; Foto, solo el artista). Gana quien haga más respuestas correctas en el minuto.</p>` : ""}
-      <h2>Dificultad</h2>
-      <button id="btn-diff-baja" class="${st.difficulty === "baja" ? "" : "secondary"}">Baja 🌱</button>
-      <button id="btn-diff-media" class="${st.difficulty === "media" ? "" : "secondary"}">Media 🎵</button>
-      <button id="btn-diff-alta" class="${st.difficulty === "alta" ? "" : "secondary"}">Alta 🔥</button>
-      <p>Baja: solo himnos que todos conocen, con la letra y la foto más fáciles. Media: las conocidas. Alta: todo el catálogo, con letra y foto difíciles.</p>
-    </div>`;
+    </div>
+    <div class="card center"><h2>Invita con el link</h2><p class="share-link">${esc(shareLink())}</p><button id="btn-share">📲 Compartir sala</button><button class="secondary" id="btn-share-wa">💬 WhatsApp</button></div>`;
     if (!session.playerToken) {
       html += `<div class="card"><h2>¿Tú también juegas?</h2>
         <label>Tu nombre</label><input id="host-name" class="name" maxlength="24">
@@ -595,6 +727,7 @@ function renderHost() {
     html += `<button id="btn-start" class="green" ${st.playerCount < minPlayers ? "disabled" : ""}>${st.mode === "solo" ? "¡A jugar! 🎲 Primera canción" : "¡A jugar! 🎲 Sorteo y primer duelo"}</button>`;
   } else if (st.phase === "finished") {
     html += st.mode === "solo" ? finishedSoloHtml(st) : `<div class="card center"><h2>🏆 ¡${esc(st.winner || "")} es el Music King!</h2></div>`;
+    html += `<div class="card center"><button class="green" id="btn-again">${st.mode === "solo" ? "🔁 Volver a intentarlo" : "🔁 Otra partida"}</button><button class="secondary" id="btn-leave">Salir</button></div>`;
   } else if (st.mode === "solo") {
     // El elemento central del modo: la cuenta regresiva del minuto, en grande.
     if (st.solo && st.solo.endsAt) html += `<div class="big-timer">⏱️ ${fmtTime(Math.max(0, st.solo.endsAt - Date.now()))}</div>`;
@@ -616,26 +749,38 @@ function renderHost() {
     }
   }
   html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings)}</div>`;
-  html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
+  if (st.phase !== "finished") html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
   app.innerHTML = html;
   const leave = document.getElementById("btn-leave");
   if (leave) leave.onclick = () => { session = null; saveSession(); clearInterval(pollTimer); audio.pause(); renderHome(); };
+  const again = document.getElementById("btn-again");
+  if (again) again.onclick = async () => { try { await api("/api/playAgain", { code: session.code, hostToken: session.token }); lastStateJson = ""; fetchState(); } catch (e) { alert(e.message); } };
+  const shareBtn = document.getElementById("btn-share");
+  if (shareBtn) shareBtn.onclick = async () => {
+    const link = shareLink();
+    if (typeof navigator !== "undefined" && navigator.share) {
+      try { await navigator.share({ title: "Music King", text: "Únete a mi sala de Music King 👑", url: link }); } catch { /* compartir cancelado */ }
+      return;
+    }
+    try { await navigator.clipboard.writeText(link); alert("Link copiado: " + link); }
+    catch { alert("Copia este link: " + link); }
+  };
+  const waBtn = document.getElementById("btn-share-wa");
+  if (waBtn) waBtn.onclick = () => { window.open("https://wa.me/?text=" + encodeURIComponent("Únete a mi sala de Music King 👑 " + shareLink()), "_blank"); };
+  const hn0 = document.getElementById("host-name");
+  if (hn0) hn0.value = savedName();
   const mj = document.getElementById("btn-mode-judge");
   if (mj) mj.onclick = async () => { await api("/api/setMode", { code: session.code, hostToken: session.token, mode: "judge" }); fetchState(); };
   const mn = document.getElementById("btn-mode-nojudge");
   if (mn) mn.onclick = async () => { await api("/api/setMode", { code: session.code, hostToken: session.token, mode: "nojudge" }); fetchState(); };
   const ms = document.getElementById("btn-mode-solo");
   if (ms) ms.onclick = async () => { await api("/api/setMode", { code: session.code, hostToken: session.token, mode: "solo" }); fetchState(); };
-  for (const d of ["baja", "media", "alta"]) {
-    const b = document.getElementById("btn-diff-" + d);
-    if (b) b.onclick = async () => { await api("/api/setDifficulty", { code: session.code, hostToken: session.token, difficulty: d }); fetchState(); };
-  }
   if (session.playerToken) wireQuiz(session.playerToken);
   const hj = document.getElementById("btn-hostjoin");
   if (hj) hj.onclick = async () => {
     const name = document.getElementById("host-name").value.trim();
     if (!name) return alert("Escribe tu nombre");
-    try { const out = await api("/api/hostJoin", { code: session.code, hostToken: session.token, name }); session.playerToken = out.token; saveSession(); fetchState(); }
+    try { const out = await api("/api/hostJoin", { code: session.code, hostToken: session.token, name }); rememberName(name); session.playerToken = out.token; session.name = name; saveSession(); fetchState(); }
     catch (e) { alert(e.message); }
   };
   const start = document.getElementById("btn-start");
@@ -651,6 +796,12 @@ function render() {
   const snap = captureInputs();
   if (!session) { renderHome(); restoreInputs(snap); return; }
   if (!state) { app.innerHTML = "<h1>Music <span class='gold'>King</span> 👑</h1><p class='sub'>Cargando…</p>"; return; }
+  // Camino rápido: mientras la sala siga en lobby se muestra la previa de un
+  // solo botón, no el lobby completo de grupo.
+  if (quickPrevia) {
+    if (session.role === "host" && state.phase === "lobby") { renderPrevia(); restoreInputs(snap); return; }
+    quickPrevia = false;
+  }
   if (session.role === "host") renderHost();
   else if (session.role === "judge") renderJudge();
   else renderPlayer();

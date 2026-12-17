@@ -1,59 +1,76 @@
+/* Music King — un solo color de acento (dorado), tarjetas limpias, botones
+   grandes y redondeados, una pantalla por paso. */
+:root {
+  --bg: #12101d;
+  --card: #1e1830;
+  --ink: #171130;
+  --accent: #f5c542;
+  --accent-ink: #221a00;
+  --accent-pale: #ffe9a8;
+  --muted: #bdb6d6;
+  --line: rgba(255, 255, 255, .08);
+}
 * { box-sizing: border-box; margin: 0; padding: 0; }
-body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #14101f; color: #fff; min-height: 100vh; }
-#app { max-width: 760px; margin: 0 auto; padding: 18px 14px 48px; }
-h1 { font-size: 2.6rem; text-align: center; margin: 14px 0 4px; }
-h1 .gold { color: #f5c542; }
-h2 { font-size: 1.6rem; margin: 18px 0 8px; }
-.sub { text-align: center; color: #bdb6d6; font-size: 1.1rem; margin-bottom: 16px; }
-.card { background: #221a38; border: 1px solid #3a2f5c; border-radius: 16px; padding: 18px; margin: 14px 0; }
-label { display: block; font-size: 1.05rem; margin: 10px 0 6px; color: #d9d3f0; }
-input { width: 100%; font-size: 1.4rem; padding: 12px; border-radius: 12px; border: 2px solid #4a3f78; background: #171130; color: #fff; text-transform: uppercase; }
+body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: #fff; min-height: 100vh; }
+#app { max-width: 760px; margin: 0 auto; padding: 24px 16px 56px; }
+h1 { font-size: 2.8rem; text-align: center; margin: 18px 0 6px; }
+h1 .gold { color: var(--accent); }
+h2 { font-size: 1.55rem; margin: 16px 0 8px; }
+.sub { text-align: center; color: var(--muted); font-size: 1.1rem; margin-bottom: 20px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 22px; margin: 18px 0; box-shadow: 0 6px 24px rgba(0, 0, 0, .25); }
+label { display: block; font-size: 1.05rem; margin: 12px 0 6px; color: #d9d3f0; }
+input { width: 100%; font-size: 1.4rem; padding: 14px; border-radius: 14px; border: 2px solid #3a3168; background: var(--ink); color: #fff; text-transform: uppercase; }
 input.name { text-transform: none; }
-button { font-size: 1.25rem; font-weight: 700; border: none; border-radius: 14px; padding: 14px 18px; cursor: pointer; background: #f5c542; color: #221a00; width: 100%; margin-top: 12px; }
-button.secondary { background: #4a3f78; color: #fff; }
-button.purple { background: #7b2ff7; color: #fff; }
-button.green { background: #2fbf71; color: #06270f; }
+button { font-size: 1.25rem; font-weight: 700; border: none; border-radius: 16px; padding: 16px 20px; cursor: pointer; background: var(--accent); color: var(--accent-ink); width: 100%; margin-top: 12px; }
+button.secondary { background: #2c2450; color: #fff; }
+button.purple { background: var(--accent); color: var(--accent-ink); }
+button.green { background: var(--accent); color: var(--accent-ink); }
 button:disabled { opacity: .4; cursor: not-allowed; }
 button.small { width: auto; font-size: 1rem; padding: 9px 14px; margin-top: 6px; }
-.code { font-size: 3rem; font-weight: 800; letter-spacing: .35em; text-align: center; color: #f5c542; }
+button.big-btn { font-size: 1.55rem; padding: 22px 20px; border-radius: 20px; margin-top: 16px; }
+.share-link { word-break: break-all; color: var(--accent); font-size: 1.05rem; margin: 6px 0 4px; }
+#records-card { opacity: .85; }
+#records-card h2 { font-size: 1.25rem; }
+#records-card p { color: var(--muted); }
+.code { font-size: 3rem; font-weight: 800; letter-spacing: .35em; text-align: center; color: var(--accent); }
 .code.small { font-size: 1.7rem; letter-spacing: .2em; }
 .msg { text-align: center; font-size: 1.2rem; margin: 10px 0; min-height: 1.4em; }
 .announce { background: #5c1a1a; border: 1px solid #ff7b7b; color: #ffd9d9; border-radius: 12px; padding: 12px; font-size: 1.3rem; text-align: center; margin: 12px 0; }
 table { width: 100%; border-collapse: collapse; font-size: 1.1rem; }
-th, td { padding: 8px 6px; text-align: left; border-bottom: 1px solid #3a2f5c; }
-th { color: #bdb6d6; font-size: .95rem; }
-.bar { background: #171130; border-radius: 8px; height: 12px; overflow: hidden; min-width: 70px; }
-.bar > div { background: #f5c542; height: 100%; }
-.badge { font-size: .85rem; padding: 2px 8px; border-radius: 999px; background: #4a3f78; }
-.badge.king { background: #f5c542; color: #221a00; }
-.badge.challenger { background: #2fbf71; color: #06270f; }
+th, td { padding: 8px 6px; text-align: left; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-size: .95rem; }
+.bar { background: var(--ink); border-radius: 8px; height: 12px; overflow: hidden; min-width: 70px; }
+.bar > div { background: var(--accent); height: 100%; }
+.badge { font-size: .85rem; padding: 2px 8px; border-radius: 999px; background: #2c2450; }
+.badge.king { background: var(--accent); color: var(--accent-ink); }
+.badge.challenger { background: var(--accent-pale); color: var(--accent-ink); }
 .lyric { font-size: 1.9rem; line-height: 1.4; text-align: center; padding: 16px 6px; }
 .photo { width: 100%; max-height: 380px; object-fit: contain; border-radius: 14px; background: #000; }
-.cat { text-align: center; font-size: 1.3rem; color: #f5c542; font-weight: 800; letter-spacing: .08em; }
+.cat { text-align: center; font-size: 1.3rem; color: var(--accent); font-weight: 800; letter-spacing: .08em; }
 .instr { text-align: center; font-size: 1.35rem; margin: 10px 0; }
-.big-timer { font-size: 3.2rem; font-weight: 800; text-align: center; color: #f5c542; margin: 4px 0 8px; line-height: 1.1; }
+.big-timer { font-size: 3.2rem; font-weight: 800; text-align: center; color: var(--accent); margin: 4px 0 8px; line-height: 1.1; }
 .mypoints { text-align: center; margin: 8px 0; }
-.mypoints .num { font-size: 4.2rem; font-weight: 800; color: #f5c542; line-height: 1; }
+.mypoints .num { font-size: 4.2rem; font-weight: 800; color: var(--accent); line-height: 1; }
 .mypoints .lbl { font-size: 1.2rem; color: #d9d3f0; }
 /* Disco de vinilo = buzzer */
 .disc-wrap { display: flex; justify-content: center; margin: 20px 0; }
 .disc { width: 250px; height: 250px; border-radius: 50%; border: none; cursor: pointer; position: relative;
   background: repeating-radial-gradient(circle at center, #0a0a0a 0 3px, #1c1c1c 3px 6px);
   box-shadow: 0 10px 34px rgba(0,0,0,.6), inset 0 0 0 4px #000; display: flex; align-items: center; justify-content: center; }
-.disc .label { width: 104px; height: 104px; border-radius: 50%; background: #7b2ff7; color: #fff; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 1.15rem; font-weight: 800; padding: 8px; }
-.disc.gold .label { background: #f5c542; color: #221a00; }
-.disc.green .label { background: #2fbf71; color: #06270f; }
+.disc .label { width: 104px; height: 104px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); display: flex; align-items: center; justify-content: center; text-align: center; font-size: 1.15rem; font-weight: 800; padding: 8px; }
+.disc.gold .label { background: var(--accent); color: var(--accent-ink); }
+.disc.green .label { background: var(--accent-pale); color: var(--accent-ink); }
 .disc:disabled { opacity: .45; cursor: not-allowed; }
 .disc:not(:disabled):active { transform: scale(.96); }
 @keyframes spin { to { transform: rotate(360deg); } }
 .disc.spinning { animation: spin 2.4s linear infinite; }
 .part-btns { display: grid; gap: 10px; margin-top: 10px; }
-.part-btn { background: #171130; color: #fff; border: 2px solid #4a3f78; }
-.part-btn.on { background: #2fbf71; color: #06270f; border-color: #2fbf71; }
-.quiz-label { font-size: 1.2rem; font-weight: 700; color: #f5c542; margin: 16px 0 2px; }
+.part-btn { background: var(--ink); color: #fff; border: 2px solid #3a3168; }
+.part-btn.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.quiz-label { font-size: 1.2rem; font-weight: 700; color: var(--accent); margin: 16px 0 2px; }
 .opt { margin-top: 0; text-align: left; }
 .answers { font-size: 1.35rem; line-height: 1.6; text-align: center; }
 .hidden { display: none; }
-.linkish { background: none; color: #bdb6d6; font-size: 1rem; text-decoration: underline; width: auto; padding: 6px; }
+.linkish { background: none; color: var(--muted); font-size: 1rem; text-decoration: underline; width: auto; padding: 6px; }
 .center { text-align: center; }
 ol.steps { font-size: 1.2rem; line-height: 1.7; padding-left: 22px; }
