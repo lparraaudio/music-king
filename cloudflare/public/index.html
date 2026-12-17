@@ -2,13 +2,18 @@
 <html lang="es">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a0817">
 <title>Music King 👑</title>
-<link rel="stylesheet" href="/style.css">
+<!-- Blindaje anti-caché: los assets llevan ?v= con versión. SUBE la versión
+     en CADA despliegue que toque app.js o style.css: una URL nueva jamás se
+     sirve desde la caché vieja del teléfono. Además el Worker sella estas
+     respuestas con Cache-Control: no-cache (revalidación obligatoria). -->
+<link rel="stylesheet" href="/style.css?v=20261217-1">
 </head>
 <body>
 <div id="app"></div>
 <audio id="audio" preload="auto"></audio>
-<script src="/app.js"></script>
+<script src="/app.js?v=20261217-1"></script>
 </body>
 </html>

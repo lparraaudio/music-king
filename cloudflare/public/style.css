@@ -1,76 +1,211 @@
-/* Music King — un solo color de acento (dorado), tarjetas limpias, botones
-   grandes y redondeados, una pantalla por paso. */
+/* Music King — tema oscuro premium tipo app de música.
+   Fondo con degradados suaves, tarjetas de cristal (translúcidas + blur +
+   borde luminoso), UN acento dorado con brillo en degradado, botones grandes
+   y redondeados con micro-animación al toque, y el disco como vinilo real.
+   Los nombres de clases son contrato con public/app.js y con las pruebas:
+   no renombrar sin actualizar ambos. */
 :root {
-  --bg: #12101d;
-  --card: #1e1830;
-  --ink: #171130;
-  --accent: #f5c542;
-  --accent-ink: #221a00;
-  --accent-pale: #ffe9a8;
-  --muted: #bdb6d6;
-  --line: rgba(255, 255, 255, .08);
+  --bg: #070512;
+  --ink: #0d0a1f;
+  --gold: #f5c542;
+  --gold-hi: #ffedb3;
+  --gold-lo: #cf8f12;
+  --gold-ink: #241a00;
+  --gold-pale: #ffe9a8;
+  --muted: #b9b2d9;
+  --line: rgba(255, 255, 255, .13);
+  --glass: linear-gradient(165deg, rgba(255, 255, 255, .075), rgba(255, 255, 255, .028));
+  --gold-grad: linear-gradient(160deg, var(--gold-hi) 0%, var(--gold) 48%, var(--gold-lo) 100%);
+  --shadow-card: 0 18px 42px rgba(0, 0, 0, .45), inset 0 1px 0 rgba(255, 255, 255, .12);
+  --shadow-btn: 0 12px 26px rgba(245, 197, 66, .22), inset 0 1px 0 rgba(255, 255, 255, .55), inset 0 -2px 6px rgba(146, 96, 0, .35);
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
-body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: #fff; min-height: 100vh; }
-#app { max-width: 760px; margin: 0 auto; padding: 24px 16px 56px; }
-h1 { font-size: 2.8rem; text-align: center; margin: 18px 0 6px; }
-h1 .gold { color: var(--accent); }
-h2 { font-size: 1.55rem; margin: 16px 0 8px; }
-.sub { text-align: center; color: var(--muted); font-size: 1.1rem; margin-bottom: 20px; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 22px; margin: 18px 0; box-shadow: 0 6px 24px rgba(0, 0, 0, .25); }
-label { display: block; font-size: 1.05rem; margin: 12px 0 6px; color: #d9d3f0; }
-input { width: 100%; font-size: 1.4rem; padding: 14px; border-radius: 14px; border: 2px solid #3a3168; background: var(--ink); color: #fff; text-transform: uppercase; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: #fff;
+  min-height: 100vh;
+  background:
+    radial-gradient(1100px 520px at 85% -10%, rgba(245, 197, 66, .14), rgba(245, 197, 66, 0) 60%),
+    radial-gradient(900px 620px at -10% 22%, rgba(124, 77, 255, .20), rgba(124, 77, 255, 0) 62%),
+    radial-gradient(1000px 700px at 50% 115%, rgba(64, 32, 140, .28), rgba(64, 32, 140, 0) 65%),
+    var(--bg);
+  background-attachment: fixed;
+}
+#app { max-width: 760px; margin: 0 auto; padding: 26px 16px 60px; }
+
+/* Entrada de pantalla: fade/slide suave SOLO al navegar (la clase la pone el
+   cliente cuando cambia la firma de pantalla, no en cada tick del polling). */
+#app.screen-in > * { animation: mk-in .38s cubic-bezier(.22, .8, .32, 1) both; }
+#app.screen-in > *:nth-child(2) { animation-delay: .05s; }
+#app.screen-in > *:nth-child(3) { animation-delay: .1s; }
+#app.screen-in > *:nth-child(4) { animation-delay: .15s; }
+#app.screen-in > *:nth-child(5) { animation-delay: .2s; }
+@keyframes mk-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
+
+h1 { font-size: 3rem; font-weight: 800; text-align: center; letter-spacing: .01em; margin: 20px 0 6px; text-shadow: 0 6px 30px rgba(0, 0, 0, .5); }
+h1 .gold { background: var(--gold-grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+h2 { font-size: 1.55rem; font-weight: 750; margin: 16px 0 8px; }
+.sub { text-align: center; color: var(--muted); font-size: 1.12rem; letter-spacing: .02em; margin-bottom: 22px; }
+.card {
+  background: var(--glass);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  backdrop-filter: blur(16px) saturate(150%);
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  padding: 24px;
+  margin: 20px 0;
+  box-shadow: var(--shadow-card);
+}
+label { display: block; font-size: 1.05rem; margin: 14px 0 6px; color: #ddd8f5; }
+input {
+  width: 100%; font-size: 1.4rem; padding: 15px 16px; border-radius: 16px;
+  border: 1.5px solid rgba(255, 255, 255, .16);
+  background: rgba(9, 7, 22, .66); color: #fff; text-transform: uppercase;
+  outline: none; transition: border-color .15s ease, box-shadow .15s ease;
+}
 input.name { text-transform: none; }
-button { font-size: 1.25rem; font-weight: 700; border: none; border-radius: 16px; padding: 16px 20px; cursor: pointer; background: var(--accent); color: var(--accent-ink); width: 100%; margin-top: 12px; }
-button.secondary { background: #2c2450; color: #fff; }
-button.purple { background: var(--accent); color: var(--accent-ink); }
-button.green { background: var(--accent); color: var(--accent-ink); }
-button:disabled { opacity: .4; cursor: not-allowed; }
+input:focus { border-color: var(--gold); box-shadow: 0 0 0 4px rgba(245, 197, 66, .22); }
+button {
+  font-size: 1.25rem; font-weight: 750; border: none; border-radius: 18px;
+  padding: 16px 20px; cursor: pointer; width: 100%; margin-top: 12px;
+  background: var(--gold-grad); color: var(--gold-ink); box-shadow: var(--shadow-btn);
+  transition: transform .12s ease, box-shadow .12s ease, filter .12s ease;
+  -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+}
+button:active { transform: scale(.97); }
+button.secondary {
+  background: linear-gradient(165deg, rgba(255, 255, 255, .10), rgba(255, 255, 255, .045));
+  color: #fff; border: 1px solid var(--line);
+  box-shadow: 0 10px 22px rgba(0, 0, 0, .35), inset 0 1px 0 rgba(255, 255, 255, .14);
+}
+button.purple { background: var(--gold-grad); color: var(--gold-ink); }
+button.green { background: var(--gold-grad); color: var(--gold-ink); }
+button:disabled { opacity: .38; cursor: not-allowed; box-shadow: none; }
+button:disabled:active { transform: none; }
 button.small { width: auto; font-size: 1rem; padding: 9px 14px; margin-top: 6px; }
-button.big-btn { font-size: 1.55rem; padding: 22px 20px; border-radius: 20px; margin-top: 16px; }
-.share-link { word-break: break-all; color: var(--accent); font-size: 1.05rem; margin: 6px 0 4px; }
-#records-card { opacity: .85; }
+button.big-btn {
+  font-size: 1.6rem; font-weight: 800; padding: 24px 20px; border-radius: 24px; margin-top: 16px;
+  letter-spacing: .01em;
+}
+button:focus-visible, input:focus-visible { outline: 2px solid rgba(245, 197, 66, .75); outline-offset: 2px; }
+.share-link { word-break: break-all; color: var(--gold); font-size: 1.05rem; margin: 6px 0 4px; }
+#records-card { opacity: .92; }
 #records-card h2 { font-size: 1.25rem; }
 #records-card p { color: var(--muted); }
-.code { font-size: 3rem; font-weight: 800; letter-spacing: .35em; text-align: center; color: var(--accent); }
+.code {
+  font-size: 3rem; font-weight: 800; letter-spacing: .35em; text-align: center;
+  background: var(--gold-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 4px 18px rgba(245, 197, 66, .30));
+}
 .code.small { font-size: 1.7rem; letter-spacing: .2em; }
 .msg { text-align: center; font-size: 1.2rem; margin: 10px 0; min-height: 1.4em; }
-.announce { background: #5c1a1a; border: 1px solid #ff7b7b; color: #ffd9d9; border-radius: 12px; padding: 12px; font-size: 1.3rem; text-align: center; margin: 12px 0; }
-table { width: 100%; border-collapse: collapse; font-size: 1.1rem; }
-th, td { padding: 8px 6px; text-align: left; border-bottom: 1px solid var(--line); }
-th { color: var(--muted); font-size: .95rem; }
-.bar { background: var(--ink); border-radius: 8px; height: 12px; overflow: hidden; min-width: 70px; }
-.bar > div { background: var(--accent); height: 100%; }
-.badge { font-size: .85rem; padding: 2px 8px; border-radius: 999px; background: #2c2450; }
-.badge.king { background: var(--accent); color: var(--accent-ink); }
-.badge.challenger { background: var(--accent-pale); color: var(--accent-ink); }
-.lyric { font-size: 1.9rem; line-height: 1.4; text-align: center; padding: 16px 6px; }
-.photo { width: 100%; max-height: 380px; object-fit: contain; border-radius: 14px; background: #000; }
-.cat { text-align: center; font-size: 1.3rem; color: var(--accent); font-weight: 800; letter-spacing: .08em; }
+.announce {
+  background: linear-gradient(165deg, rgba(255, 96, 96, .20), rgba(255, 96, 96, .10));
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 138, 138, .5); color: #ffe1e1;
+  border-radius: 16px; padding: 13px; font-size: 1.3rem; font-weight: 650; text-align: center; margin: 12px 0;
+  box-shadow: 0 10px 26px rgba(120, 10, 10, .35), inset 0 1px 0 rgba(255, 255, 255, .14);
+}
+
+/* Marcador tipo leaderboard: filas de cristal y el líder destacado en dorado. */
+table { width: 100%; border-collapse: collapse; font-size: 1.12rem; }
+th, td { padding: 10px 8px; text-align: left; border-bottom: 1px solid rgba(255, 255, 255, .07); }
+th { color: var(--muted); font-size: .88rem; font-weight: 700; text-transform: uppercase; letter-spacing: .09em; }
+tbody tr:last-child td, table tr:last-child td { border-bottom: none; }
+tr.leader td {
+  background: linear-gradient(90deg, rgba(245, 197, 66, .20), rgba(245, 197, 66, .04));
+  border-bottom-color: rgba(245, 197, 66, .35);
+}
+tr.leader td:first-child { color: var(--gold); font-weight: 800; border-radius: 12px 0 0 12px; }
+tr.leader td:last-child { border-radius: 0 12px 12px 0; }
+.bar { background: rgba(255, 255, 255, .10); border-radius: 999px; height: 12px; overflow: hidden; min-width: 70px; }
+.bar > div { background: var(--gold-grad); height: 100%; border-radius: 999px; box-shadow: 0 0 10px rgba(245, 197, 66, .45); transition: width .45s ease; }
+.badge { font-size: .85rem; font-weight: 700; padding: 3px 10px; border-radius: 999px; background: rgba(255, 255, 255, .10); border: 1px solid var(--line); white-space: nowrap; }
+.badge.king { background: var(--gold-grad); color: var(--gold-ink); border: none; box-shadow: 0 4px 12px rgba(245, 197, 66, .35); }
+.badge.challenger { background: rgba(255, 233, 168, .16); color: var(--gold-pale); border-color: rgba(255, 233, 168, .4); }
+
+.lyric { font-size: 2rem; font-weight: 600; line-height: 1.45; text-align: center; padding: 18px 8px; text-shadow: 0 4px 22px rgba(0, 0, 0, .45); }
+.photo { width: 100%; max-height: 380px; object-fit: contain; border-radius: 20px; background: #000; border: 1px solid var(--line); box-shadow: 0 16px 36px rgba(0, 0, 0, .5); }
+.cat { text-align: center; font-size: 1.28rem; color: var(--gold); font-weight: 800; letter-spacing: .14em; text-shadow: 0 0 18px rgba(245, 197, 66, .35); }
 .instr { text-align: center; font-size: 1.35rem; margin: 10px 0; }
-.big-timer { font-size: 3.2rem; font-weight: 800; text-align: center; color: var(--accent); margin: 4px 0 8px; line-height: 1.1; }
+.big-timer {
+  font-size: 3.6rem; font-weight: 800; text-align: center; margin: 4px 0 10px; line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  background: var(--gold-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 4px 20px rgba(245, 197, 66, .30));
+}
 .mypoints { text-align: center; margin: 8px 0; }
-.mypoints .num { font-size: 4.2rem; font-weight: 800; color: var(--accent); line-height: 1; }
-.mypoints .lbl { font-size: 1.2rem; color: #d9d3f0; }
-/* Disco de vinilo = buzzer */
-.disc-wrap { display: flex; justify-content: center; margin: 20px 0; }
-.disc { width: 250px; height: 250px; border-radius: 50%; border: none; cursor: pointer; position: relative;
-  background: repeating-radial-gradient(circle at center, #0a0a0a 0 3px, #1c1c1c 3px 6px);
-  box-shadow: 0 10px 34px rgba(0,0,0,.6), inset 0 0 0 4px #000; display: flex; align-items: center; justify-content: center; }
-.disc .label { width: 104px; height: 104px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); display: flex; align-items: center; justify-content: center; text-align: center; font-size: 1.15rem; font-weight: 800; padding: 8px; }
-.disc.gold .label { background: var(--accent); color: var(--accent-ink); }
-.disc.green .label { background: var(--accent-pale); color: var(--accent-ink); }
-.disc:disabled { opacity: .45; cursor: not-allowed; }
-.disc:not(:disabled):active { transform: scale(.96); }
+.mypoints .num {
+  font-size: 4.6rem; font-weight: 800; line-height: 1;
+  background: var(--gold-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 4px 18px rgba(245, 197, 66, .28));
+}
+.mypoints .lbl { font-size: 1.2rem; color: #ddd8f5; }
+
+/* Disco de vinilo = buzzer: surcos radiales, un brillo cónico que SÍ muestra
+   el giro (los surcos son simétricos al rotar) y etiqueta central dorada con
+   el nombre, siempre derecha y legible. */
+.disc-wrap { display: flex; justify-content: center; margin: 22px 0; }
+.disc {
+  width: min(260px, 74vw); aspect-ratio: 1; border-radius: 50%; border: none; cursor: pointer;
+  position: relative; overflow: hidden; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  background:
+    radial-gradient(circle at 32% 26%, rgba(255, 255, 255, .15), rgba(255, 255, 255, 0) 44%),
+    repeating-radial-gradient(circle at center, #0a0a0c 0 2px, #1b1b20 2px 4px);
+  box-shadow: 0 26px 54px rgba(0, 0, 0, .65), inset 0 0 0 1px rgba(255, 255, 255, .07), inset 0 0 70px rgba(0, 0, 0, .85);
+  transition: transform .12s ease, box-shadow .2s ease;
+}
+.disc::before {
+  content: ""; position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
+  background:
+    conic-gradient(from 18deg, transparent 0deg, rgba(255, 255, 255, .14) 16deg, transparent 40deg, transparent 178deg, rgba(255, 255, 255, .10) 198deg, transparent 222deg, transparent 360deg),
+    radial-gradient(circle at center, transparent 57%, rgba(0, 0, 0, .38) 100%);
+}
+.disc.spinning::before { animation: spin 3.2s linear infinite; }
+.disc .label {
+  position: relative; z-index: 1; width: 44%; aspect-ratio: 1; border-radius: 50%;
+  background: radial-gradient(circle at 34% 28%, var(--gold-hi), var(--gold) 56%, var(--gold-lo));
+  color: var(--gold-ink);
+  box-shadow: inset 0 0 0 2px rgba(122, 74, 0, .38), inset 0 -6px 14px rgba(122, 74, 0, .30), 0 5px 16px rgba(0, 0, 0, .5);
+  display: flex; align-items: center; justify-content: center; text-align: center;
+  font-size: 1.18rem; font-weight: 800; line-height: 1.15; padding: 10px;
+}
+.disc.gold { box-shadow: 0 26px 54px rgba(0, 0, 0, .65), 0 0 44px rgba(245, 197, 66, .28), inset 0 0 0 1px rgba(245, 197, 66, .35), inset 0 0 70px rgba(0, 0, 0, .85); }
+.disc.gold .label { background: radial-gradient(circle at 34% 28%, #fff3c4, var(--gold) 52%, #e0a81c); }
+.disc.green .label { background: radial-gradient(circle at 34% 28%, #fff8dc, var(--gold-pale) 58%, #ecc85e); }
+.disc:disabled { opacity: .45; cursor: not-allowed; filter: saturate(.55); }
+.disc:disabled:active { transform: none; }
+.disc:not(:disabled):active { transform: scale(.965); }
 @keyframes spin { to { transform: rotate(360deg); } }
-.disc.spinning { animation: spin 2.4s linear infinite; }
+
 .part-btns { display: grid; gap: 10px; margin-top: 10px; }
-.part-btn { background: var(--ink); color: #fff; border: 2px solid #3a3168; }
-.part-btn.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-.quiz-label { font-size: 1.2rem; font-weight: 700; color: var(--accent); margin: 16px 0 2px; }
+.part-btn {
+  background: rgba(9, 7, 22, .55); color: #fff;
+  border: 1.5px solid rgba(255, 255, 255, .16);
+  box-shadow: 0 8px 18px rgba(0, 0, 0, .30), inset 0 1px 0 rgba(255, 255, 255, .08);
+}
+.part-btn.on { background: var(--gold-grad); color: var(--gold-ink); border-color: rgba(255, 237, 179, .8); box-shadow: var(--shadow-btn); }
+.quiz-label { font-size: 1.22rem; font-weight: 750; color: var(--gold); margin: 18px 0 2px; letter-spacing: .02em; }
 .opt { margin-top: 0; text-align: left; }
-.answers { font-size: 1.35rem; line-height: 1.6; text-align: center; }
+.answers { font-size: 1.38rem; line-height: 1.6; text-align: center; }
 .hidden { display: none; }
-.linkish { background: none; color: var(--muted); font-size: 1rem; text-decoration: underline; width: auto; padding: 6px; }
+.linkish { background: none; box-shadow: none; color: var(--muted); font-size: 1rem; font-weight: 600; text-decoration: underline; width: auto; padding: 6px; }
+.linkish:active { transform: none; }
 .center { text-align: center; }
 ol.steps { font-size: 1.2rem; line-height: 1.7; padding-left: 22px; }
+
+@media (max-width: 480px) {
+  #app { padding: 20px 14px 52px; }
+  h1 { font-size: 2.45rem; }
+  .big-timer { font-size: 3.1rem; }
+  .lyric { font-size: 1.72rem; }
+  .card { padding: 20px; border-radius: 22px; }
+  button.big-btn { font-size: 1.45rem; padding: 22px 18px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .disc.spinning::before { animation: none; }
+  #app.screen-in > * { animation: none; }
+  button, input, .bar > div { transition: none; }
+}

@@ -30,10 +30,34 @@ let quickPrevia = false; // pantalla previa simple del camino rápido individual
 // media pulsación, tampoco se reconstruye nada.
 let lastStateJson = "";
 let pointerDown = false;
-if (app && typeof app.addEventListener === "function") app.addEventListener("pointerdown", () => { pointerDown = true; });
+let pointerDownAt = 0;
+if (app && typeof app.addEventListener === "function") app.addEventListener("pointerdown", () => { pointerDown = true; pointerDownAt = Date.now(); });
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-  window.addEventListener("pointerup", () => { pointerDown = false; });
-  window.addEventListener("pointercancel", () => { pointerDown = false; });
+  const clearPointer = () => { pointerDown = false; };
+  window.addEventListener("pointerup", clearPointer);
+  window.addEventListener("pointercancel", clearPointer);
+  window.addEventListener("click", clearPointer, true);
+}
+// Red de seguridad: si un pointerup/pointercancel se pierde (webviews que se
+// quedan el gesto, gestos del sistema), la bandera no puede bloquear los
+// renders para siempre — una pulsación «en curso» de más de 2 s no es real.
+function pointerDownActive() { return pointerDown && Date.now() - pointerDownAt < 2000; }
+
+// Firma de la pantalla que se está mostrando (rol + fase + modo + ronda).
+// Sirve para distinguir NAVEGACIÓN (cambió la pantalla: hay que pintar sí o
+// sí) de un tick pasivo del polling sobre la misma pantalla (ahí sí aplican
+// las protecciones de abajo). Sin esto, la protección «no pintar si un input
+// tiene el foco» se convertía en un candado mortal en iOS: Safari NO mueve el
+// foco al tocar un botón, así que tras escribir el nombre y tocar «¡A jugar!»
+// el input seguía enfocado (y en el DOM, porque nadie pintaba) y NINGÚN tick
+// pintaba jamás la partida: «le pico a Individual y no pasa nada».
+let lastScreenSig = "";
+function screenSig() {
+  if (!session) return "home";
+  if (!state) return "loading";
+  const r = state.round;
+  const rk = r ? [r.startedAt || "", r.stage || "", r.answererId || "", r.category || ""].join(":") : "-";
+  return [session.role, quickPrevia ? "previa" : "", state.phase || "", state.mode || "", rk, state.winner || ""].join("|");
 }
 
 function fmtTime(ms) {
@@ -102,27 +126,38 @@ async function fetchState() {
   }
   handleAudio();
   checkSoloClocks();
-  // Si el usuario está escribiendo en un input (p. ej. su nombre en el lobby),
-  // no re-renderizamos este tick: el innerHTML borraría lo que está escribiendo.
-  // El estado ya quedó actualizado; el siguiente tick sin foco ya pinta.
-  const ae = document.activeElement;
-  if (ae && ae.tagName === "INPUT") return;
-  // A media pulsación tampoco: reconstruir el DOM entre el pointerdown y el
-  // click se come el toque (el clic cae sobre un nodo que ya no existe).
-  if (pointerDown) return;
-  // Pantalla final: el estado ya no cambia. Si el que llega es idéntico al ya
-  // pintado, no se reconstruye — así los botones («Volver a intentarlo»,
-  // «Salir») responden al primer clic, sin esperar al siguiente tick.
-  let stateJson = "";
-  try { stateJson = JSON.stringify(state); } catch { stateJson = ""; }
-  if (state.phase === "finished" && stateJson && stateJson === lastStateJson) return;
-  lastStateJson = stateJson;
+  // Si la pantalla CAMBIÓ (navegación: el usuario tocó algo que mueve de
+  // pantalla — entrar a la previa, arrancar la partida, terminar, etc.) se
+  // pinta SIEMPRE, sin importar focos ni pulsaciones: bloquear ese pintado
+  // era el bug de «le pico y no pasa nada» (en iOS el foco se queda en el
+  // input del nombre y ningún tick pintaba la partida).
+  // Solo si es la MISMA pantalla aplican las protecciones de los ticks
+  // pasivos:
+  if (screenSig() === lastScreenSig) {
+    // Si el usuario está escribiendo en un input (p. ej. su nombre en el
+    // lobby), no re-renderizamos este tick: el innerHTML borraría lo que está
+    // escribiendo. El estado ya quedó actualizado; el siguiente tick sin foco
+    // ya pinta. (La preservación de inputs cubre los demás renders.)
+    const ae = document.activeElement;
+    if (ae && ae.tagName === "INPUT") return;
+    // A media pulsación tampoco: reconstruir el DOM entre el pointerdown y el
+    // click se come el toque (el clic cae sobre un nodo que ya no existe).
+    if (pointerDownActive()) return;
+    // Pantalla final: el estado ya no cambia. Si el que llega es idéntico al
+    // ya pintado, no se reconstruye — así los botones («Volver a intentarlo»,
+    // «Salir») responden al primer clic, sin esperar al siguiente tick.
+    let stateJson = "";
+    try { stateJson = JSON.stringify(state); } catch { stateJson = ""; }
+    if (state.phase === "finished" && stateJson && stateJson === lastStateJson) return;
+    lastStateJson = stateJson;
+  }
   render();
 }
 
 function startPolling() {
   clearInterval(pollTimer);
   lastStateJson = "";
+  lastScreenSig = ""; // el primer estado tras (re)entrar siempre se pinta
   fetchState();
   pollTimer = setInterval(fetchState, 1000);
 }
@@ -347,6 +382,7 @@ function renderHome(msg) {
     try {
       const out = await api("/api/join", { code, name });
       rememberName(name);
+      blurActiveInput();
       session = { role: "player", code: out.code, token: out.token, name };
       saveSession(); startPolling();
     } catch (e) { alert(e.message); }
@@ -403,6 +439,7 @@ function showQuickNameForm() {
     const name = (input ? input.value : "").trim();
     if (!name) return alert("Escribe tu nombre");
     rememberName(name);
+    blurActiveInput();
     try {
       await createSoloRoom(name);
       await api("/api/start", { code: session.code, hostToken: session.token });
@@ -450,7 +487,7 @@ function standingsTable(st) {
   if (!st || !st.length) return "<p>Todavía no entra nadie.</p>";
   const badge = (s) => s === "king" ? '<span class="badge king">👑 En la silla</span>' : s === "challenger" ? '<span class="badge challenger">Retador</span>' : s === "bench" ? '<span class="badge">En la cola</span>' : "";
   return `<table><tr><th>#</th><th>Jugador</th><th>Pts</th><th>Faltan</th><th></th></tr>` +
-    st.map((p) => `<tr><td>${p.place}</td><td>${esc(p.name)} ${badge(p.status)}</td><td><b>${p.points}</b></td><td>${p.toWin}</td><td><div class="bar"><div style="width:${Math.min(100, p.points * 5)}%"></div></div></td></tr>`).join("") +
+    st.map((p, i) => `<tr${i === 0 ? ' class="leader"' : ""}><td>${p.place}</td><td>${esc(p.name)} ${badge(p.status)}</td><td><b>${p.points}</b></td><td>${p.toWin}</td><td><div class="bar"><div style="width:${Math.min(100, p.points * 5)}%"></div></div></td></tr>`).join("") +
     "</table>";
 }
 
@@ -780,7 +817,7 @@ function renderHost() {
   if (hj) hj.onclick = async () => {
     const name = document.getElementById("host-name").value.trim();
     if (!name) return alert("Escribe tu nombre");
-    try { const out = await api("/api/hostJoin", { code: session.code, hostToken: session.token, name }); rememberName(name); session.playerToken = out.token; session.name = name; saveSession(); fetchState(); }
+    try { const out = await api("/api/hostJoin", { code: session.code, hostToken: session.token, name }); rememberName(name); blurActiveInput(); session.playerToken = out.token; session.name = name; saveSession(); fetchState(); }
     catch (e) { alert(e.message); }
   };
   const start = document.getElementById("btn-start");
@@ -792,7 +829,28 @@ function renderHost() {
   wireAudioButtons();
 }
 
+// Al tocar un botón que arranca/mueve de pantalla, el input del nombre puede
+// conservar el foco (iOS): soltarlo cierra el teclado y deja la pantalla
+// limpia. El pintado ya no depende de esto (ver screenSig), es solo pulido.
+function blurActiveInput() {
+  const ae = document.activeElement;
+  if (ae && ae.tagName === "INPUT" && typeof ae.blur === "function") ae.blur();
+}
+
 function render() {
+  const before = lastScreenSig;
+  renderNow();
+  lastScreenSig = screenSig();
+  // Animación de entrada: solo cuando la pantalla CAMBIA (navegación), no en
+  // cada tick del polling — por eso cuelga de la firma y no del render.
+  if (lastScreenSig !== before && app && app.classList && typeof app.classList.add === "function") {
+    app.classList.remove("screen-in");
+    if (typeof app.getBoundingClientRect === "function") void app.getBoundingClientRect(); // reinicia la animación
+    app.classList.add("screen-in");
+  }
+}
+
+function renderNow() {
   const snap = captureInputs();
   if (!session) { renderHome(); restoreInputs(snap); return; }
   if (!state) { app.innerHTML = "<h1>Music <span class='gold'>King</span> 👑</h1><p class='sub'>Cargando…</p>"; return; }
