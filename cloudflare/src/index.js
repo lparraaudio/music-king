@@ -2,8 +2,9 @@
 //
 // Arquitectura:
 // - Los archivos de public/ se sirven como Workers Static Assets (ver wrangler.toml).
-//   Solo /api/* entra a este Worker (run_worker_first), así los estáticos no gastan
-//   requests del Worker.
+//   /api/* y el cascarón (/, index, app.js, style.css) pasan primero por este
+//   Worker (run_worker_first); el cascarón solo se sella con Cache-Control:
+//   no-cache como blindaje anti-caché. El resto de estáticos no gasta requests.
 // - Cada sala es UN Durable Object, direccionado por su código de 4 letras
 //   (idFromName(code)). Así el estado de una sala tiene un único dueño serializado:
 //   dos celulares tocando el disco a la vez no se pisan, y salas distintas no se
@@ -313,6 +314,19 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/")) return handleApi(request, env, url);
-    return env.ASSETS.fetch(request);
+    const res = await env.ASSETS.fetch(request);
+    // Blindaje anti-caché del cascarón: el HTML y el JS/CSS de la app se
+    // sellan con Cache-Control: no-cache — el navegador puede guardarlos pero
+    // debe revalidar (ETag) antes de usarlos, así un despliegue nuevo llega
+    // siempre al teléfono. Junto con el ?v= de index.html, ningún cliente se
+    // queda mezclando versiones viejas y nuevas (bug «no pasa nada»).
+    const ct = res.headers.get("Content-Type") || "";
+    const shellPath = url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/app.js" || url.pathname === "/style.css";
+    if (shellPath || ct.includes("text/html")) {
+      const out = new Response(res.body, res);
+      out.headers.set("Cache-Control", "no-cache");
+      return out;
+    }
+    return res;
   },
 };
