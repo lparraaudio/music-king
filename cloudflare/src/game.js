@@ -53,7 +53,7 @@ export const MARATHON_LIVES = 3; // vidas del Quiz Maratón
 // y atorón eran de un cliente que nunca recibió las correcciones) y la app
 // se recarga sola UNA vez a la URL con ?v= nuevo. DEBE coincidir con el
 // CLIENT_VERSION de public/app.js y con los ?v= de public/index.html.
-export const SERVER_VERSION = "v20261217-5";
+export const SERVER_VERSION = "v20261217-6";
 
 // Preguntas del quiz del modo solo (timed) según la categoría del reto:
 // Escucha pregunta título y artista; Foto solo el artista; Letra solo el título.
@@ -310,6 +310,64 @@ export function finalizeSoloIfTimeUp(room, force = false) {
   if (!soloTimeUp(room)) return false;
   if (room.round && room.round.stage === "answer" && !force) return false; // quiz abierto: lo cierra su confirmación (o la alarma con gracia)
   finishPhase(room);
+  return true;
+}
+
+// ---------- la muerte de la ronda NO depende del cliente (v20261217-6) ----------
+// Hasta la v5, una ronda «open» del solo timed solo moría si el cliente
+// anfitrión llamaba /api/closeSong (su checkSoloTimeout), y una ronda en
+// «answer» solo avanzaba si el jugador confirmaba desde su pantalla. Con un
+// cliente viejo, roto o sin la vista de jugador (el disco/quiz del
+// anfitrión-jugador se pinta desde un fetch extra que puede fallar), la
+// ronda quedaba viva PARA SIEMPRE y «dejaba de haber juego» (Luis,
+// 2026-12-17: «desaparece el botón y deja de haber juego», capturas de las
+// salas HQSM y TCBQ). Estas dos expiraciones se evalúan EN EL SERVIDOR al
+// servir el estado (el Durable Object las corre en cada lectura, como la
+// finalización de la nota 5): cualquier cliente, por roto que esté, recibe
+// la ronda siguiente en su siguiente poll.
+export const SOLO_ANSWER_GRACE_MS = 30000; // el mismo plazo que la gracia de la alarma para un quiz abierto
+
+// Ronda «open» cuyo plazo de 10 s venció sin buzz: canción muerta, con la
+// MISMA semántica que el closeSong del cliente (rompe la racha y avanza).
+export function expireSoloOpenRoundIfNeeded(room) {
+  if (!room || room.mode !== "solo" || room.variant === "marathon" || room.phase !== "playing" || !room.round) return false;
+  if (room.round.stage !== "open") return false;
+  if (soloTimeUp(room)) return false; // el fin del tiempo lo cierra finalizeSoloIfTimeUp, no esto
+  if (Date.now() - room.round.startedAt < SOLO_EXPOSURE_MS) return false;
+  for (const p of room.players) breakStreak(room, p);
+  room.round.stage = "done";
+  endSong(room);
+  return true;
+}
+
+// Ronda en «answer» cuyo quiz lleva más de la gracia sin confirmarse (el
+// jugador picó el disco y su pantalla perdió el panel, cerró la pestaña o
+// su cliente murió): se califica como un confirm TODO MAL — los intentos
+// cuentan, la racha se rompe, −1 punto sin piso y el anuncio de siempre —
+// y la partida sigue. Sin esto, la ronda no tenía NINGUNA salida hasta
+// que se acababan los 2 minutos y vencía la gracia de la alarma.
+export function expireSoloAnswerIfNeeded(room) {
+  if (!room || room.mode !== "solo" || room.variant === "marathon" || room.phase !== "playing" || !room.round) return false;
+  const r = room.round;
+  if (r.stage !== "answer") return false;
+  const since = r.answeredAt || r.startedAt;
+  if (Date.now() - since < SOLO_ANSWER_GRACE_MS) return false;
+  const answerer = getPlayer(room, r.answererId);
+  if (!answerer) { r.stage = "done"; endSong(room); return true; }
+  const st = soloStatsFor(room, answerer);
+  const parts = r.quizParts && r.quizParts.length ? r.quizParts : PARTS;
+  for (const part of parts) st.attempted++;
+  breakStreak(room, answerer);
+  answerer.points -= 1; // sin piso, igual que un confirm todo mal (nota 4)
+  const announcement = `¡${answerer.name} apretó y no supo! Pierde 1 punto.`;
+  if (soloTimeUp(room)) {
+    finishPhase(room);
+    room.announcement = announcement;
+    return true;
+  }
+  r.stage = "done";
+  endSong(room);
+  room.announcement = announcement;
   return true;
 }
 
@@ -878,6 +936,7 @@ export const actions = {
       r.answererRole = "solo";
       r.answererId = p.id;
       r.stage = "answer";
+      r.answeredAt = Date.now(); // la gracia del quiz (expireSoloAnswerIfNeeded) corre desde el buzz
       // Se generan las opciones al abrirse la fase de respuesta, SOLO para la
       // parte que pregunta la categoría; las correctas quedan guardadas solo
       // dentro de la sala.
