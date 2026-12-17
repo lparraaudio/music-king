@@ -164,9 +164,12 @@ export class MusicKingRoom {
 }
 
 // ---------- Durable Object global: salón de récords del modo solo ----------
-// Una sola instancia ("global") compartida por todas las salas. Guarda tres
-// récords históricos: mejor racha de aciertos seguidos, más aciertos en una
-// partida individual y menor tiempo en llegar a 20 puntos.
+// Una sola instancia ("global") compartida por todas las salas. Guarda dos
+// récords vigentes: mejor racha de aciertos seguidos y más respuestas
+// correctas en una partida individual (la de 1 minuto). El antiguo récord de
+// "menor tiempo a 20" (fastestTime) quedó obsoleto al cambiar la mecánica del
+// modo: ya no se actualiza ni se usa; si un salón en vivo lo tuviera guardado,
+// simplemente queda ignorado.
 
 export class RecordsHall {
   constructor(ctx, env) {
@@ -228,15 +231,7 @@ export class RecordsHall {
         res.record = true;
         res.mostCorrect = ev.correctTotal;
       }
-      if (
-        typeof ev.timeMs === "number" &&
-        ev.timeMs > 0 &&
-        (!this.records.fastestTime || ev.timeMs < this.records.fastestTime.value)
-      ) {
-        this.records.fastestTime = { value: ev.timeMs, name: ev.name };
-        res.record = true;
-        res.fastestTime = ev.timeMs;
-      }
+      // ev.timeMs ya no se procesa: el récord de tiempo a 20 desapareció.
       return res;
     }
     return null;
