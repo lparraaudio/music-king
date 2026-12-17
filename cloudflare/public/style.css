@@ -20,7 +20,10 @@
   --shadow-btn: 0 12px 26px rgba(245, 197, 66, .22), inset 0 1px 0 rgba(255, 255, 255, .55), inset 0 -2px 6px rgba(146, 96, 0, .35);
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
-html { -webkit-text-size-adjust: 100%; }
+/* scrollbar-gutter: el ancho útil no cambia cuando la barra de scroll
+   aparece/desaparece al crecer el contenido (récords, fases): sin esto la
+   página «brinca» de lado a lado. */
+html { -webkit-text-size-adjust: 100%; scrollbar-gutter: stable; }
 body {
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   color: #fff;
@@ -90,7 +93,9 @@ button.big-btn {
 }
 button:focus-visible, input:focus-visible { outline: 2px solid rgba(245, 197, 66, .75); outline-offset: 2px; }
 .share-link { word-break: break-all; color: var(--gold); font-size: 1.05rem; margin: 6px 0 4px; }
-#records-card { opacity: .92; }
+/* min-height: la tarjeta de récords reserva su espacio ANTES de que el
+   fetch resuelva, para que al llenarse no empuje el resto de la pantalla. */
+#records-card { opacity: .92; min-height: 148px; }
 #records-card h2 { font-size: 1.25rem; }
 #records-card p { color: var(--muted); }
 .code {
@@ -126,7 +131,9 @@ tr.leader td:last-child { border-radius: 0 12px 12px 0; }
 .badge.challenger { background: rgba(255, 233, 168, .16); color: var(--gold-pale); border-color: rgba(255, 233, 168, .4); }
 
 .lyric { font-size: 2rem; font-weight: 600; line-height: 1.45; text-align: center; padding: 18px 8px; text-shadow: 0 4px 22px rgba(0, 0, 0, .45); }
-.photo { width: 100%; max-height: 380px; object-fit: contain; border-radius: 20px; background: #000; border: 1px solid var(--line); box-shadow: 0 16px 36px rgba(0, 0, 0, .5); }
+/* aspect-ratio: la caja de la foto queda reservada antes de que la imagen
+   cargue; cuando llega, no empuja nada (era una fuente de «brincos»). */
+.photo { width: 100%; aspect-ratio: 4 / 3; max-height: 380px; object-fit: contain; border-radius: 20px; background: #000; border: 1px solid var(--line); box-shadow: 0 16px 36px rgba(0, 0, 0, .5); }
 .cat { text-align: center; font-size: 1.28rem; color: var(--gold); font-weight: 800; letter-spacing: .14em; text-shadow: 0 0 18px rgba(245, 197, 66, .35); }
 .instr { text-align: center; font-size: 1.35rem; margin: 10px 0; }
 .big-timer {

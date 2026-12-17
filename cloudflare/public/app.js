@@ -23,42 +23,70 @@ const SOLO_MS = 10000;
 // las secciones de grupo/juez se despliegan solo al tocarlos.
 let homeSection = null; // null | "group" | "judge"
 let quickPrevia = false; // pantalla previa simple del camino rápido individual
-// Fiabilidad de los clics en pantallas estáticas (p. ej. la final): si el
-// estado que llega del polling es idéntico al ya pintado, no se reconstruye el
-// DOM — reconstruirlo entre la pulsación y el clic se comía el primer toque
-// (el botón «Salir» necesitaba varios clics). Y mientras un dedo/mouse está a
-// media pulsación, tampoco se reconstruye nada.
-let lastStateJson = "";
-let pointerDown = false;
-let pointerDownAt = 0;
-if (app && typeof app.addEventListener === "function") app.addEventListener("pointerdown", () => { pointerDown = true; pointerDownAt = Date.now(); });
-if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-  const clearPointer = () => { pointerDown = false; };
-  window.addEventListener("pointerup", clearPointer);
-  window.addEventListener("pointercancel", clearPointer);
-  window.addEventListener("click", clearPointer, true);
-}
-// Red de seguridad: si un pointerup/pointercancel se pierde (webviews que se
-// quedan el gesto, gestos del sistema), la bandera no puede bloquear los
-// renders para siempre — una pulsación «en curso» de más de 2 s no es real.
-function pointerDownActive() { return pointerDown && Date.now() - pointerDownAt < 2000; }
-
-// Firma de la pantalla que se está mostrando (rol + fase + modo + ronda).
-// Sirve para distinguir NAVEGACIÓN (cambió la pantalla: hay que pintar sí o
-// sí) de un tick pasivo del polling sobre la misma pantalla (ahí sí aplican
-// las protecciones de abajo). Sin esto, la protección «no pintar si un input
-// tiene el foco» se convertía en un candado mortal en iOS: Safari NO mueve el
-// foco al tocar un botón, así que tras escribir el nombre y tocar «¡A jugar!»
-// el input seguía enfocado (y en el DOM, porque nadie pintaba) y NINGÚN tick
-// pintaba jamás la partida: «le pico a Individual y no pasa nada».
-let lastScreenSig = "";
+// ---------- render por firma: la pantalla se CONSTRUYE solo si cambia ----------
+// El bug del parpadeo/brinco (2026-12-16, tras el rediseño): render()
+// reconstruía TODO el DOM (innerHTML completo) en CADA tick del polling
+// (1 s), y la clase de animación de entrada «screen-in» nunca se quitaba de
+// #app, así que cada reconstrucción reproducía el fade/slide de entrada sobre
+// toda la pantalla: parpadeo perpetuo, botones reemplazados a mitad de toque
+// («no se puede avanzar»), la foto recreada y el scroll reseteado («se siente
+// como si se estuviera actualizando»). La pantalla final no parpadeaba porque
+// su dedupe por JSON frenaba las reconstrucciones, y el inicio tampoco
+// (sin sesión no hay polling): por eso la verificación con perfil limpio, que
+// aterrizaba en esas pantallas, no lo vio.
+//
+// Arquitectura actual:
+// - La pantalla se construye (innerHTML) SOLO cuando cambia su FIRMA
+//   (screenSig + uiSig). La firma contiene ÚNICAMENTE identidad de pantalla:
+//   valores que cambian por EVENTOS (acciones del usuario o del servidor),
+//   jamás valores derivados del reloj (nada de endsAt/restantes/transcurridos:
+//   un campo que avanza con el tiempo haría «cambiar» la firma en cada tick y
+//   reabriría el bucle de reconstrucciones).
+// - En los ticks de la MISMA pantalla, tickUpdate() actualiza EN SITIO solo
+//   los textos que sí corren con el reloj (cuenta del minuto, cuenta de los
+//   10 s, puntos) y estados puntuales (disco, aviso de audio): no se reemplaza
+//   ningún nodo estructural, así que nada brinca, nada se recarga y los
+//   botones responden al primer toque sin guardas de foco/pulsación.
+// - La animación de entrada se reproduce solo al cambiar la pantalla y la
+//   clase se RETIRA al terminar (~700 ms): si quedara puesta, cualquier
+//   reconstrucción posterior volvería a animar todos los hijos.
+//
+// La firma también conserva el arreglo del bug de iOS («le pico a Individual
+// y no pasa nada»): un cambio de pantalla se pinta SIEMPRE, sin importar que
+// un input conserve el foco (Safari no lo suelta al tocar un botón); y lo que
+// el usuario esté escribiendo sobrevive a cualquier reconstrucción gracias a
+// captureInputs/restoreInputs.
+let lastFullSig = ""; // firma completa de lo último construido ("" = nada aún)
+let lastScreenSig = ""; // solo la parte de pantalla, para la animación de entrada
 function screenSig() {
   if (!session) return "home";
   if (!state) return "loading";
   const r = state.round;
   const rk = r ? [r.startedAt || "", r.stage || "", r.answererId || "", r.category || ""].join(":") : "-";
-  return [session.role, quickPrevia ? "previa" : "", state.phase || "", state.mode || "", rk, state.winner || ""].join("|");
+  return [
+    session.role,
+    quickPrevia ? "previa" : "",
+    state.phase || "",
+    state.mode || "",
+    state.announcement || "",
+    state.playerCount || 0,
+    session.playerToken ? "hp" : "",
+    rk,
+    state.winner || "",
+  ].join("|");
 }
+// Estado de UI del propio cliente que cambia el CONTENIDO de la pantalla sin
+// cambiar el estado del servidor: revelar respuestas, marcas de confirmación
+// y elecciones del quiz. También es por eventos (toques), nunca por reloj.
+function uiSig() {
+  return [
+    answersRevealed ? "rev:" + revealKey : "",
+    confirmKey + ":" + (confirmParts.title ? 1 : 0) + (confirmParts.artist ? 1 : 0) + (confirmParts.decade ? 1 : 0),
+    quizKey + ":" + ["title", "artist", "decade"].map((p) => quizChoices[p] || "").join(","),
+    homeSection || "",
+  ].join("|");
+}
+function fullSig() { return screenSig() + "¦" + uiSig(); }
 
 function fmtTime(ms) {
   if (ms == null || isNaN(ms)) return "";
@@ -114,8 +142,10 @@ async function fetchState() {
   const role = session.role;
   const token = role === "player" ? session.token : session.token;
   const r = await fetch(`/api/state?code=${encodeURIComponent(session.code)}&role=${role}&token=${encodeURIComponent(token)}`);
-  if (!r.ok) { // sesión inválida
-    clearInterval(pollTimer); session = null; saveSession(); renderHome("Tu sesión expiró. Vuelve a entrar.");
+  if (!r.ok) { // sesión inválida o sala expirada en el servidor: se aterriza
+    // en el inicio con aviso, UNA sola vez y sin bucle (sin sesión ya no hay
+    // polling que repinte nada).
+    clearInterval(pollTimer); session = null; state = null; saveSession(); renderHome("Tu sesión expiró. Vuelve a entrar.");
     return;
   }
   state = await r.json();
@@ -126,38 +156,16 @@ async function fetchState() {
   }
   handleAudio();
   checkSoloClocks();
-  // Si la pantalla CAMBIÓ (navegación: el usuario tocó algo que mueve de
-  // pantalla — entrar a la previa, arrancar la partida, terminar, etc.) se
-  // pinta SIEMPRE, sin importar focos ni pulsaciones: bloquear ese pintado
-  // era el bug de «le pico y no pasa nada» (en iOS el foco se queda en el
-  // input del nombre y ningún tick pintaba la partida).
-  // Solo si es la MISMA pantalla aplican las protecciones de los ticks
-  // pasivos:
-  if (screenSig() === lastScreenSig) {
-    // Si el usuario está escribiendo en un input (p. ej. su nombre en el
-    // lobby), no re-renderizamos este tick: el innerHTML borraría lo que está
-    // escribiendo. El estado ya quedó actualizado; el siguiente tick sin foco
-    // ya pinta. (La preservación de inputs cubre los demás renders.)
-    const ae = document.activeElement;
-    if (ae && ae.tagName === "INPUT") return;
-    // A media pulsación tampoco: reconstruir el DOM entre el pointerdown y el
-    // click se come el toque (el clic cae sobre un nodo que ya no existe).
-    if (pointerDownActive()) return;
-    // Pantalla final: el estado ya no cambia. Si el que llega es idéntico al
-    // ya pintado, no se reconstruye — así los botones («Volver a intentarlo»,
-    // «Salir») responden al primer clic, sin esperar al siguiente tick.
-    let stateJson = "";
-    try { stateJson = JSON.stringify(state); } catch { stateJson = ""; }
-    if (state.phase === "finished" && stateJson && stateJson === lastStateJson) return;
-    lastStateJson = stateJson;
-  }
+  // render() decide: si la firma cambió se construye la pantalla nueva
+  // (SIEMPRE, haya foco en un input o no — el candado de iOS); si es la
+  // misma pantalla, solo se actualizan en sitio los relojes y puntos.
   render();
 }
 
 function startPolling() {
   clearInterval(pollTimer);
-  lastStateJson = "";
-  lastScreenSig = ""; // el primer estado tras (re)entrar siempre se pinta
+  lastFullSig = ""; // el primer estado tras (re)entrar siempre se construye
+  lastScreenSig = "";
   fetchState();
   pollTimer = setInterval(fetchState, 1000);
 }
@@ -207,13 +215,17 @@ function checkSoloTimeout() {
 // «▶️ Tocar para escuchar» y «⏭️ Saltar canción» (ver challengeHtml).
 let audioHealth = { key: "", phase: "idle", since: 0, progressAt: 0 }; // phase: idle|pending|ok|bad
 let helpKey = ""; // ronda para la que se pidió la ayuda de audio (letra/foto)
+// HTML actualmente dentro de las cajitas de audio (#audio-status y
+// #help-audio): tickUpdate solo las reescribe si el texto cambia de verdad.
+let audioStatusCache = "";
+let helpAudioCache = "";
 
 function trackPlay(key) {
   audioHealth = { key, phase: "pending", since: Date.now(), progressAt: 0 };
   const p = audio.play();
   if (p && typeof p.catch === "function") {
     p.catch(() => {
-      if (audioHealth.key === key) { audioHealth.phase = "bad"; render(); }
+      if (audioHealth.key === key) { audioHealth.phase = "bad"; tickUpdate(); }
     });
   }
 }
@@ -224,7 +236,7 @@ audio.addEventListener("timeupdate", () => {
   if (!audio.paused && audioHealth.phase !== "idle") { audioHealth.phase = "ok"; audioHealth.progressAt = Date.now(); }
 });
 audio.addEventListener("error", () => {
-  if (audioHealth.key) { audioHealth.phase = "bad"; render(); }
+  if (audioHealth.key) { audioHealth.phase = "bad"; tickUpdate(); }
 });
 function audioReallyPlaying() {
   return audioHealth.phase === "ok" && !audio.paused && Date.now() - audioHealth.progressAt < 3000;
@@ -239,11 +251,11 @@ function audioBroken() {
 function wireAudioButtons() {
   const play = document.getElementById("btn-audio-play");
   if (play) play.onclick = () => {
-    if (state && state.round && state.round.category !== "escucha") { playHelp(); render(); return; }
+    if (state && state.round && state.round.category !== "escucha") { playHelp(); tickUpdate(); return; }
     audioHealth.phase = "pending"; audioHealth.since = Date.now();
     const p = audio.play();
-    if (p && typeof p.catch === "function") p.catch(() => { audioHealth.phase = "bad"; render(); });
-    render();
+    if (p && typeof p.catch === "function") p.catch(() => { audioHealth.phase = "bad"; tickUpdate(); });
+    tickUpdate();
   };
   const skip = document.getElementById("btn-audio-skip");
   if (skip) skip.onclick = async () => {
@@ -399,6 +411,8 @@ function renderHome(msg) {
   };
   loadRecords();
   restoreInputs(snap);
+  lastFullSig = fullSig(); // el inicio ya quedó construido con esta firma
+  lastScreenSig = screenSig();
 }
 
 // ---------- camino rápido Individual (dos toques) ----------
@@ -483,11 +497,14 @@ async function loadRecords() {
   } catch { el.innerHTML = empty; }
 }
 
-function standingsTable(st) {
+function standingsTable(st, mode) {
   if (!st || !st.length) return "<p>Todavía no entra nadie.</p>";
   const badge = (s) => s === "king" ? '<span class="badge king">👑 En la silla</span>' : s === "challenger" ? '<span class="badge challenger">Retador</span>' : s === "bench" ? '<span class="badge">En la cola</span>' : "";
-  return `<table><tr><th>#</th><th>Jugador</th><th>Pts</th><th>Faltan</th><th></th></tr>` +
-    st.map((p, i) => `<tr${i === 0 ? ' class="leader"' : ""}><td>${p.place}</td><td>${esc(p.name)} ${badge(p.status)}</td><td><b>${p.points}</b></td><td>${p.toWin}</td><td><div class="bar"><div style="width:${Math.min(100, p.points * 5)}%"></div></div></td></tr>`).join("") +
+  // En modo solo NO hay meta de 20 puntos (es 1 minuto contra el reloj): la
+  // columna «Faltan» y la barra hacia 20 no se muestran, serían texto viejo.
+  const soloMode = mode === "solo";
+  return `<table><tr><th>#</th><th>Jugador</th><th>Pts</th>${soloMode ? "" : "<th>Faltan</th>"}<th></th></tr>` +
+    st.map((p, i) => `<tr${i === 0 ? ' class="leader"' : ""}><td>${p.place}</td><td>${esc(p.name)} ${badge(p.status)}</td><td><b>${p.points}</b></td>${soloMode ? "" : `<td>${p.toWin}</td>`}<td><div class="bar"><div style="width:${Math.min(100, p.points * 5)}%"></div></div></td></tr>`).join("") +
     "</table>";
 }
 
@@ -502,29 +519,44 @@ function audioStatusHtml(isHost) {
   return `<p class="instr">🎧 Cargando…</p>`;
 }
 
+// Ayuda de audio de Letra/Foto (en modo solo NO hay: rompería el reto de los
+// 10 s). Si la ayuda se pidió y no sonó, aviso honesto con reintento al toque.
+// Vive en su cajita #help-audio para que tickUpdate la refresque en sitio.
+function helpAudioHtml() {
+  if (!state || !state.round) return "";
+  const r = state.round;
+  if (helpKey === "help|" + state.code + "|" + r.startedAt && audioBroken()) {
+    return `<div class="announce">⚠️ No se oye</div><button id="btn-audio-play">▶️ Tocar para escuchar</button>`;
+  }
+  return `<button class="secondary" onclick="playHelp()">▶️ Escuchar la canción</button>`;
+}
+
 function challengeHtml(r, isHost) {
   if (!r) return "";
   const solo = Boolean(state && state.mode === "solo");
   const expired = solo && soloExpired(r);
   let inner = `<div class="cat">${r.category === "escucha" ? "🎵 ESCUCHA" : r.category === "letra" ? "✍️ LETRA" : "📸 FOTO"}</div>`;
   if (solo && r.stage === "open") {
-    inner += expired ? `<p class="instr">⏰</p>` : `<p class="instr">⏱️ <b>${soloRemaining(r)}</b></p>`;
+    inner += `<p class="instr" id="exposure-wrap">${expired ? "⏰" : `⏱️ <b id="exposure-num">${soloRemaining(r)}</b>`}</p>`;
   }
-  if (expired) {
-    // Cumplidos los 10 s el reto se oculta (letra, foto y audio) hasta que el
-    // anfitrión cierra la canción muerta y llega la siguiente.
-  } else if (r.category === "escucha") {
-    if (r.stage === "open") inner += audioStatusHtml(isHost);
-  } else {
-    if (r.category === "letra") inner += `<div class="lyric">“${esc(r.lyric)}”</div>`;
-    if (r.category === "foto") inner += `<img class="photo" src="${esc(r.photo)}" alt="Foto del artista">`;
-    // Ayuda de audio (en modo solo NO hay: rompería el reto de los 10 s).
-    // Si la ayuda se pidió y no sonó, aviso honesto con reintento al toque.
-    if (isHost && r.stage === "open" && !solo) {
-      if (helpKey === "help|" + state.code + "|" + r.startedAt && audioBroken()) {
-        inner += `<div class="announce">⚠️ No se oye</div><button id="btn-audio-play">▶️ Tocar para escuchar</button>`;
-      } else {
-        inner += `<button class="secondary" onclick="playHelp()">▶️ Escuchar la canción</button>`;
+  // El cuerpo del reto vive en #challenge-body: al cumplirse los 10 s,
+  // tickUpdate lo oculta y lo vacía EN SITIO (sin reconstruir la pantalla)
+  // hasta que el anfitrión cierra la canción muerta y llega la siguiente.
+  inner += `<div id="challenge-body"${expired ? ' class="hidden"' : ""}>`;
+  if (!expired) {
+    if (r.category === "escucha") {
+      if (r.stage === "open") {
+        const ah = audioStatusHtml(isHost);
+        audioStatusCache = ah;
+        inner += `<div id="audio-status">${ah}</div>`;
+      }
+    } else {
+      if (r.category === "letra") inner += `<div class="lyric">“${esc(r.lyric)}”</div>`;
+      if (r.category === "foto") inner += `<img class="photo" src="${esc(r.photo)}" alt="Foto del artista">`;
+      if (isHost && r.stage === "open" && !solo) {
+        const hh = helpAudioHtml();
+        helpAudioCache = hh;
+        inner += `<div id="help-audio">${hh}</div>`;
       }
     }
   }
@@ -532,6 +564,7 @@ function challengeHtml(r, isHost) {
   if (r.stage === "rival") inner += `<p class="instr">😏 ¡Robo del rival!</p>`;
   if (r.stage === "bench") inner += `<p class="instr">🪑 ¡Robo de la banca!</p>`;
   if (r.stage === "done" && r.answers) inner += `<div class="answers">Era <b>${esc(r.answers.title)}</b> — ${esc(r.answers.artist)} (${esc(r.answers.decade)})</div>`;
+  inner += `</div>`;
   return `<div class="card">${inner}</div>`;
 }
 
@@ -571,7 +604,9 @@ function discHtml(pv) {
   const cls = me.status === "king" ? "gold" : me.status === "challenger" ? "green" : "";
   const spinning = pv.round && pv.round.stage === "open" ? "spinning" : "";
   const expiredSolo = pv.mode === "solo" && pv.round && (soloExpired(pv.round) || soloGameUp(pv));
-  return `<div class="disc-wrap"><button class="disc ${cls} ${spinning}" id="disc" ${enabled ? "" : "disabled"}><span class="label">${esc(me.name)}</span></button></div>${expiredSolo ? `<p class="instr">⏰</p>` : ""}`;
+  // La nota ⏰ existe siempre (oculta si no expiró): tickUpdate la muestra en
+  // sitio al cumplirse los 10 s, sin reconstruir la pantalla ni recrear el disco.
+  return `<div class="disc-wrap"><button class="disc ${cls} ${spinning}" id="disc" ${enabled ? "" : "disabled"}><span class="label">${esc(me.name)}</span></button></div><p class="instr${expiredSolo ? "" : " hidden"}" id="disc-expired-note">⏰</p>`;
 }
 
 // Panel de opción múltiple del modo solo: llega solo a quien apretó el disco.
@@ -642,7 +677,7 @@ function renderPlayer() {
   const me = pv.me;
   let html = `<h1>Music <span class="gold">King</span> 👑</h1>`;
   if (pv.announcement) html += `<div class="announce">${esc(pv.announcement)}</div>`;
-  html += `<div class="mypoints"><div class="num">${me.points}</div><div class="lbl">${pv.mode === "solo" ? "puntos" : `puntos · Te faltan ${me.toWin} para ganar`}</div></div>`;
+  html += `<div class="mypoints"><div class="num" id="my-points-num">${me.points}</div><div class="lbl" id="my-points-lbl">${pv.mode === "solo" ? "puntos" : `puntos · Te faltan ${me.toWin} para ganar`}</div></div>`;
   if (pv.phase === "lobby") {
     html += `<div class="card center"><h2>Ya estás dentro ✅</h2><p>La partida la empieza el anfitrión desde la pantalla principal.</p><p>Jugadores en la sala: <b>${pv.playerCount}</b></p></div>`;
   } else if (pv.phase === "finished") {
@@ -651,7 +686,7 @@ function renderPlayer() {
   } else {
     // Durante la partida, lo esencial y en grande: la cuenta del minuto (solo),
     // el reto, el disco y los puntos propios.
-    if (pv.mode === "solo" && pv.solo && pv.solo.endsAt) html += `<div class="big-timer">⏱️ ${fmtTime(Math.max(0, pv.solo.endsAt - Date.now()))}</div>`;
+    if (pv.mode === "solo" && pv.solo && pv.solo.endsAt) html += `<div class="big-timer" id="big-timer">⏱️ ${fmtTime(Math.max(0, pv.solo.endsAt - Date.now()))}</div>`;
     if (pv.mode !== "solo") html += battleLineHtml(pv);
     html += challengeHtml(pv.round, false);
     html += discHtml(pv);
@@ -671,7 +706,7 @@ function renderPlayer() {
     }
     html += `</div>`;
   }
-  if (pv.phase !== "playing") html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(pv.standings)}</div>`;
+  if (pv.phase !== "playing") html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(pv.standings, pv.mode)}</div>`;
   if (pv.phase !== "finished") html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
   app.innerHTML = html;
   const leave = document.getElementById("btn-leave");
@@ -719,7 +754,7 @@ function renderJudge() {
       }
     }
   }
-  html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings)}</div>`;
+  html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings, st.mode)}</div>`;
   if (st.phase !== "finished") html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
   app.innerHTML = html;
   const leave = document.getElementById("btn-leave");
@@ -767,11 +802,11 @@ function renderHost() {
     html += `<div class="card center"><button class="green" id="btn-again">${st.mode === "solo" ? "🔁 Volver a intentarlo" : "🔁 Otra partida"}</button><button class="secondary" id="btn-leave">Salir</button></div>`;
   } else if (st.mode === "solo") {
     // El elemento central del modo: la cuenta regresiva del minuto, en grande.
-    if (st.solo && st.solo.endsAt) html += `<div class="big-timer">⏱️ ${fmtTime(Math.max(0, st.solo.endsAt - Date.now()))}</div>`;
+    if (st.solo && st.solo.endsAt) html += `<div class="big-timer" id="big-timer">⏱️ ${fmtTime(Math.max(0, st.solo.endsAt - Date.now()))}</div>`;
     html += challengeHtml(st.round, true);
     // Disco y opción múltiple del anfitrión-jugador (juega desde esta pantalla)
     if (session.playerToken && st.playerView && st.playerView.me) {
-      html += `<div class="card"><div class="mypoints"><div class="num">${st.playerView.me.points}</div><div class="lbl">puntos</div></div>${discHtml(st.playerView)}</div>`;
+      html += `<div class="card"><div class="mypoints"><div class="num" id="my-points-num">${st.playerView.me.points}</div><div class="lbl" id="my-points-lbl">puntos</div></div>${discHtml(st.playerView)}</div>`;
       html += quizPanelHtml(st.playerView);
     }
   } else {
@@ -782,16 +817,16 @@ function renderHost() {
     }
     // Disco del anfitrión-jugador
     if (session.playerToken && st.playerView && st.playerView.me) {
-      html += `<div class="card"><div class="mypoints"><div class="num">${st.playerView.me.points}</div><div class="lbl">puntos · te faltan ${st.playerView.me.toWin}</div></div>${discHtml(st.playerView)}</div>`;
+      html += `<div class="card"><div class="mypoints"><div class="num" id="my-points-num">${st.playerView.me.points}</div><div class="lbl" id="my-points-lbl">puntos · te faltan ${st.playerView.me.toWin}</div></div>${discHtml(st.playerView)}</div>`;
     }
   }
-  html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings)}</div>`;
+  html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings, st.mode)}</div>`;
   if (st.phase !== "finished") html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
   app.innerHTML = html;
   const leave = document.getElementById("btn-leave");
   if (leave) leave.onclick = () => { session = null; saveSession(); clearInterval(pollTimer); audio.pause(); renderHome(); };
   const again = document.getElementById("btn-again");
-  if (again) again.onclick = async () => { try { await api("/api/playAgain", { code: session.code, hostToken: session.token }); lastStateJson = ""; fetchState(); } catch (e) { alert(e.message); } };
+  if (again) again.onclick = async () => { try { await api("/api/playAgain", { code: session.code, hostToken: session.token }); lastFullSig = ""; fetchState(); } catch (e) { alert(e.message); } };
   const shareBtn = document.getElementById("btn-share");
   if (shareBtn) shareBtn.onclick = async () => {
     const link = shareLink();
@@ -837,17 +872,83 @@ function blurActiveInput() {
   if (ae && ae.tagName === "INPUT" && typeof ae.blur === "function") ae.blur();
 }
 
-function render() {
-  const before = lastScreenSig;
-  renderNow();
-  lastScreenSig = screenSig();
-  // Animación de entrada: solo cuando la pantalla CAMBIA (navegación), no en
-  // cada tick del polling — por eso cuelga de la firma y no del render.
-  if (lastScreenSig !== before && app && app.classList && typeof app.classList.add === "function") {
-    app.classList.remove("screen-in");
-    if (typeof app.getBoundingClientRect === "function") void app.getBoundingClientRect(); // reinicia la animación
-    app.classList.add("screen-in");
+let entranceTimer = null;
+function playEntrance() {
+  if (!app || !app.classList || typeof app.classList.add !== "function") return;
+  app.classList.remove("screen-in");
+  if (typeof app.getBoundingClientRect === "function") void app.getBoundingClientRect(); // reinicia la animación
+  app.classList.add("screen-in");
+  // La clase se RETIRA al terminar la animación: si quedara puesta, el CSS
+  // (#app.screen-in > *) animaría a cualquier hijo insertado después y cada
+  // reconstrucción volvería a parpadear — esa era la mitad del bug.
+  if (entranceTimer) clearTimeout(entranceTimer);
+  entranceTimer = setTimeout(() => { if (app.classList && typeof app.classList.remove === "function") app.classList.remove("screen-in"); }, 700);
+}
+
+// Tick de la MISMA pantalla: se actualiza EN SITIO solo lo que corre con el
+// reloj o con eventos puntuales. No se toca el innerHTML de #app: ningún nodo
+// estructural se reemplaza, la foto no se recrea, el disco no reinicia su
+// giro, el scroll no se mueve y los botones nunca desaparecen bajo el dedo.
+function tickUpdate() {
+  if (!session || !state) return;
+  // Cuenta regresiva del minuto (modo solo; anfitrión y jugador).
+  const bt = document.getElementById("big-timer");
+  if (bt && state.solo && state.solo.endsAt) bt.textContent = "⏱️ " + fmtTime(Math.max(0, state.solo.endsAt - Date.now()));
+  const r = state.round;
+  // Cuenta de exposición de 10 s: el número en sitio; al expirar, el cuerpo
+  // del reto se oculta y se vacía (una sola vez, en la transición).
+  if (r && state.mode === "solo" && r.stage === "open") {
+    const expired = soloExpired(r);
+    const wrap = document.getElementById("exposure-wrap");
+    if (wrap) {
+      if (expired) { if (wrap.textContent !== "⏰") wrap.textContent = "⏰"; }
+      else {
+        const num = document.getElementById("exposure-num");
+        if (num) num.textContent = String(soloRemaining(r));
+        else wrap.innerHTML = `⏱️ <b id="exposure-num">${soloRemaining(r)}</b>`;
+      }
+    }
+    const body = document.getElementById("challenge-body");
+    if (body) {
+      body.className = expired ? "hidden" : "";
+      if (expired && body.innerHTML) body.innerHTML = "";
+    }
   }
+  // Estado honesto del audio: solo se reescribe su cajita si el texto cambió.
+  const as = document.getElementById("audio-status");
+  if (as) {
+    const html = audioStatusHtml(session.role === "host");
+    if (html !== audioStatusCache) { as.innerHTML = html; audioStatusCache = html; wireAudioButtons(); }
+  }
+  const ha = document.getElementById("help-audio");
+  if (ha) {
+    const html = helpAudioHtml();
+    if (html !== helpAudioCache) { ha.innerHTML = html; helpAudioCache = html; wireAudioButtons(); }
+  }
+  // Puntos propios y estado del disco (jugador, o anfitrión que también juega).
+  const pv = session.role === "player" ? state : state.playerView;
+  if (pv && pv.me) {
+    const num = document.getElementById("my-points-num");
+    if (num) num.textContent = String(pv.me.points);
+    const lbl = document.getElementById("my-points-lbl");
+    if (lbl) lbl.textContent = pv.mode === "solo" ? "puntos" : (session.role === "player" ? `puntos · Te faltan ${pv.me.toWin} para ganar` : `puntos · te faltan ${pv.me.toWin}`);
+    const disc = document.getElementById("disc");
+    if (disc) disc.disabled = !canBuzz(pv);
+    const note = document.getElementById("disc-expired-note");
+    if (note) note.className = pv.mode === "solo" && pv.round && (soloExpired(pv.round) || soloGameUp(pv)) ? "instr" : "instr hidden";
+  }
+}
+
+function render() {
+  // Misma firma = misma pantalla: jamás se reconstruye; solo tickUpdate().
+  if (lastFullSig !== "" && fullSig() === lastFullSig) { tickUpdate(); return; }
+  const prevScreen = lastScreenSig;
+  renderNow();
+  lastFullSig = fullSig(); // se recalcula tras pintar: renderNow puede mover quickPrevia
+  lastScreenSig = screenSig();
+  // Animación de entrada: solo cuando la PANTALLA cambia (navegación), no en
+  // cada tick del polling ni en cambios menores de UI dentro de la pantalla.
+  if (lastScreenSig !== prevScreen) playEntrance();
 }
 
 function renderNow() {
