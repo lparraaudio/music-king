@@ -31,6 +31,7 @@ th { color: #bdb6d6; font-size: .95rem; }
 .photo { width: 100%; max-height: 380px; object-fit: contain; border-radius: 14px; background: #000; }
 .cat { text-align: center; font-size: 1.3rem; color: #f5c542; font-weight: 800; letter-spacing: .08em; }
 .instr { text-align: center; font-size: 1.35rem; margin: 10px 0; }
+.big-timer { font-size: 3.2rem; font-weight: 800; text-align: center; color: #f5c542; margin: 4px 0 8px; line-height: 1.1; }
 .mypoints { text-align: center; margin: 8px 0; }
 .mypoints .num { font-size: 4.2rem; font-weight: 800; color: #f5c542; line-height: 1; }
 .mypoints .lbl { font-size: 1.2rem; color: #d9d3f0; }
@@ -49,6 +50,8 @@ th { color: #bdb6d6; font-size: .95rem; }
 .part-btns { display: grid; gap: 10px; margin-top: 10px; }
 .part-btn { background: #171130; color: #fff; border: 2px solid #4a3f78; }
 .part-btn.on { background: #2fbf71; color: #06270f; border-color: #2fbf71; }
+.quiz-label { font-size: 1.2rem; font-weight: 700; color: #f5c542; margin: 16px 0 2px; }
+.opt { margin-top: 0; text-align: left; }
 .answers { font-size: 1.35rem; line-height: 1.6; text-align: center; }
 .hidden { display: none; }
 .linkish { background: none; color: #bdb6d6; font-size: 1rem; text-decoration: underline; width: auto; padding: 6px; }

@@ -33,6 +33,10 @@ function soloExpired(r) {
 function soloRemaining(r) {
   return Math.max(0, Math.ceil((SOLO_MS - (Date.now() - r.startedAt)) / 1000));
 }
+// ¿Ya se acabó el minuto total de la partida individual?
+function soloGameUp(st) {
+  return Boolean(st && st.solo && st.solo.endsAt && Date.now() >= st.solo.endsAt);
+}
 
 function saveSession() { localStorage.setItem("mk-session", JSON.stringify(session)); }
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
@@ -60,7 +64,7 @@ async function fetchState() {
     if (rp.ok) state.playerView = await rp.json();
   }
   handleAudio();
-  checkSoloTimeout();
+  checkSoloClocks();
   // Si el usuario está escribiendo en un input (p. ej. su nombre en el lobby),
   // no re-renderizamos este tick: el innerHTML borraría lo que está escribiendo.
   // El estado ya quedó actualizado; el siguiente tick sin foco ya pinta.
@@ -73,6 +77,28 @@ function startPolling() {
   clearInterval(pollTimer);
   fetchState();
   pollTimer = setInterval(fetchState, 1000);
+}
+
+let soloEndKey = ""; // la partida solo ya se cerró por fin del minuto (una sola vez)
+
+// Relojes del modo solo (solo actúa el cliente anfitrión):
+// 1) Fin del minuto total: si no hay quiz abierto, la partida se cierra de
+//    inmediato; si hay quiz abierto, se espera a que el jugador confirme
+//    (el servidor califica ese quiz y cierra la partida ahí mismo).
+// 2) Canción muerta: la ronda "open" pasó de 10 s sin que nadie apretara.
+function checkSoloClocks() {
+  if (!session || session.role !== "host") return;
+  if (!state || state.mode !== "solo" || state.phase !== "playing" || !state.round) return;
+  if (soloGameUp(state)) {
+    if (state.round.stage !== "open") return; // quiz abierto: se cierra al confirmar
+    const key = "end|" + state.code + "|" + state.startedAt;
+    if (soloEndKey === key) return;
+    soloEndKey = key;
+    audio.pause();
+    api("/api/closeSong", { code: session.code, token: session.token }).then(() => fetchState()).catch(() => {});
+    return;
+  }
+  checkSoloTimeout();
 }
 
 // Modo solo: si la ronda "open" ya pasó de 10 s y nadie apretó el disco, la
@@ -91,17 +117,70 @@ function checkSoloTimeout() {
 }
 
 // ---------- audio (solo suena en la pantalla principal) ----------
+// Salud del audio: el indicador de "sonando" es HONESTO — solo se afirma
+// cuando el elemento está reproduciendo de verdad (eventos playing/timeupdate
+// recientes). Si play() es rechazado por el navegador, el stream se atasca o
+// el archivo falla, la pantalla muestra «⚠️ No se oye» con los botones
+// «▶️ Tocar para escuchar» y «⏭️ Saltar canción» (ver challengeHtml).
+let audioHealth = { key: "", phase: "idle", since: 0, progressAt: 0 }; // phase: idle|pending|ok|bad
+let helpKey = ""; // ronda para la que se pidió la ayuda de audio (letra/foto)
+
+function trackPlay(key) {
+  audioHealth = { key, phase: "pending", since: Date.now(), progressAt: 0 };
+  const p = audio.play();
+  if (p && typeof p.catch === "function") {
+    p.catch(() => {
+      if (audioHealth.key === key) { audioHealth.phase = "bad"; render(); }
+    });
+  }
+}
+audio.addEventListener("playing", () => {
+  if (audioHealth.phase !== "idle") { audioHealth.phase = "ok"; audioHealth.progressAt = Date.now(); }
+});
+audio.addEventListener("timeupdate", () => {
+  if (!audio.paused && audioHealth.phase !== "idle") { audioHealth.phase = "ok"; audioHealth.progressAt = Date.now(); }
+});
+audio.addEventListener("error", () => {
+  if (audioHealth.key) { audioHealth.phase = "bad"; render(); }
+});
+function audioReallyPlaying() {
+  return audioHealth.phase === "ok" && !audio.paused && Date.now() - audioHealth.progressAt < 3000;
+}
+function audioBroken() {
+  if (audioHealth.phase === "bad") return true;
+  if (audioHealth.phase === "pending" && Date.now() - audioHealth.since >= 2000) return true; // no arrancó en ~2 s
+  if (audioHealth.phase === "ok" && !audio.paused && Date.now() - audioHealth.progressAt >= 3000) return true; // corriente atascada
+  return false;
+}
+// Botones del aviso de audio (solo existen en la vista del anfitrión).
+function wireAudioButtons() {
+  const play = document.getElementById("btn-audio-play");
+  if (play) play.onclick = () => {
+    if (state && state.round && state.round.category !== "escucha") { playHelp(); render(); return; }
+    audioHealth.phase = "pending"; audioHealth.since = Date.now();
+    const p = audio.play();
+    if (p && typeof p.catch === "function") p.catch(() => { audioHealth.phase = "bad"; render(); });
+    render();
+  };
+  const skip = document.getElementById("btn-audio-skip");
+  if (skip) skip.onclick = async () => {
+    // Salto por falla técnica: el servidor no castiga (ni puntos ni racha).
+    try { await api("/api/closeSong", { code: session.code, token: session.token, techSkip: true }); fetchState(); }
+    catch (e) { alert(e.message); }
+  };
+}
+
 function handleAudio() {
-  if (!session || session.role !== "host" || !state || !state.round) { audio.pause(); return; }
+  if (!session || session.role !== "host" || !state || !state.round) { audio.pause(); audioHealth.phase = "idle"; return; }
   const r = state.round;
-  const key = state.code + "|" + (state.duel ? state.duel.songNumber : "") + "|" + r.category + "|" + JSON.stringify(state.duel && state.duel.duelPoints) + "|" + r.stage;
+  const key = state.code + "|" + (state.duel ? state.duel.songNumber : "") + "|" + (state.solo ? state.solo.songNumber : "") + "|" + r.category + "|" + JSON.stringify(state.duel && state.duel.duelPoints) + "|" + r.stage;
   if (r.category === "escucha" && r.stage === "open" && r.previewUrl) {
     if (state.mode === "solo" && soloExpired(r)) {
       audio.pause(); // el reto de escucha dura máximo 10 s, aunque el preview dure 30
     } else if (currentSongKey !== key) {
       currentSongKey = key;
       audio.src = r.previewUrl;
-      audio.play().catch(() => {});
+      trackPlay(key);
     }
   } else if (r.stage === "answer") {
     audio.pause(); // el buzz pausa la música
@@ -112,15 +191,49 @@ function handleAudio() {
 function playHelp() {
   if (state && state.round && state.round.previewUrl) {
     helpPlaying = true;
+    helpKey = "help|" + state.code + "|" + state.round.startedAt;
     audio.src = state.round.previewUrl;
-    audio.play().catch(() => {});
+    trackPlay(helpKey);
     setTimeout(() => { helpPlaying = false; }, 31000);
   }
 }
 
 // ---------- vistas ----------
 
+// Preservación de inputs: TODOS los render reconstruyen el innerHTML, y eso
+// borraba lo que el usuario estaba escribiendo (su nombre se perdió al entrar
+// el render de los récords en el inicio, al cambiar de modo en el lobby, etc.).
+// Antes de cada render se capturan los valores de todos los inputs visibles
+// (por id), cuál tiene el foco y su selección; después del render se restaura
+// todo. Aplica a inicio, unirse, lobby con polling y cualquier otra pantalla.
+function captureInputs() {
+  const data = {};
+  app.querySelectorAll("input").forEach((el) => { if (el.id) data[el.id] = el.value; });
+  const ae = document.activeElement;
+  const snap = { data, focusId: null, sel: null };
+  if (ae && ae.tagName === "INPUT" && ae.id) {
+    snap.focusId = ae.id;
+    if (typeof ae.selectionStart === "number") snap.sel = [ae.selectionStart, ae.selectionEnd];
+  }
+  return snap;
+}
+function restoreInputs(snap) {
+  if (!snap) return;
+  for (const id of Object.keys(snap.data)) {
+    const el = document.getElementById(id);
+    if (el && el.value !== snap.data[id]) el.value = snap.data[id];
+  }
+  if (snap.focusId) {
+    const el = document.getElementById(snap.focusId);
+    if (el && document.activeElement !== el) {
+      el.focus();
+      if (snap.sel) { try { el.setSelectionRange(snap.sel[0], snap.sel[1]); } catch (e) { /* sin selección */ } }
+    }
+  }
+}
+
 function renderHome(msg) {
+  const snap = captureInputs();
   app.innerHTML = `
     <h1>Music <span class="gold">King</span> 👑</h1>
     <p class="sub">El que sepa la canción, que toque su disco.</p>
@@ -178,6 +291,7 @@ function renderHome(msg) {
     } catch (e) { alert(e.message); }
   };
   loadRecords();
+  restoreInputs(snap);
 }
 
 // Salón de récords del modo solo (global, vive en el servidor).
@@ -189,12 +303,11 @@ async function loadRecords() {
     const r = await fetch("/api/records");
     if (!r.ok) throw new Error("records");
     const rec = await r.json();
-    if (!rec.bestStreak && !rec.mostCorrect && !rec.fastestTime) { el.innerHTML = empty; return; }
+    if (!rec.bestStreak && !rec.mostCorrect) { el.innerHTML = empty; return; }
     const row = (label, e, fmt) => e ? `<p>${label}: <b>${fmt ? fmt(e.value) : e.value}</b> — ${esc(e.name)}</p>` : `<p>${label}: todavía nadie</p>`;
     el.innerHTML = `<h2>🏆 Récords — Individual</h2>` +
       row("🔥 Racha más larga de aciertos seguidos", rec.bestStreak) +
-      row("🎯 Más aciertos en una partida", rec.mostCorrect) +
-      row("⏱️ Menor tiempo en llegar a 20", rec.fastestTime, fmtTime);
+      row("🎯 Más aciertos en una partida", rec.mostCorrect);
   } catch { el.innerHTML = empty; }
 }
 
@@ -206,29 +319,46 @@ function standingsTable(st) {
     "</table>";
 }
 
+// Estado HONESTO del audio en la pantalla principal: «Sonando» solo si el
+// elemento está reproduciendo de verdad; si no arrancó en ~2 s, falló o se
+// atascó: aviso «⚠️ No se oye» con tocar-para-escuchar y saltar (sin castigo).
+// En el teléfono del jugador la ronda de Escucha solo avisa dónde suena.
+function audioStatusHtml(isHost) {
+  if (!isHost) return `<p class="instr">🔊 Suena en la pantalla principal</p>`;
+  if (audioReallyPlaying()) return `<p class="instr">🔊 Sonando</p>`;
+  if (audioBroken()) return `<div class="announce">⚠️ No se oye</div><button id="btn-audio-play">▶️ Tocar para escuchar</button><button class="secondary" id="btn-audio-skip">⏭️ Saltar canción</button>`;
+  return `<p class="instr">🎧 Cargando…</p>`;
+}
+
 function challengeHtml(r, isHost) {
   if (!r) return "";
   const solo = Boolean(state && state.mode === "solo");
   const expired = solo && soloExpired(r);
   let inner = `<div class="cat">${r.category === "escucha" ? "🎵 ESCUCHA" : r.category === "letra" ? "✍️ LETRA" : "📸 FOTO"}</div>`;
   if (solo && r.stage === "open") {
-    inner += expired
-      ? `<p class="instr">⏰ ¡Se acabó el tiempo!</p>`
-      : `<p class="instr">⏱️ Te quedan <b>${soloRemaining(r)}</b> s — ¡aprieta tu disco si la sabes!</p>`;
+    inner += expired ? `<p class="instr">⏰</p>` : `<p class="instr">⏱️ <b>${soloRemaining(r)}</b></p>`;
   }
   if (expired) {
     // Cumplidos los 10 s el reto se oculta (letra, foto y audio) hasta que el
     // anfitrión cierra la canción muerta y llega la siguiente.
+  } else if (r.category === "escucha") {
+    if (r.stage === "open") inner += audioStatusHtml(isHost);
   } else {
     if (r.category === "letra") inner += `<div class="lyric">“${esc(r.lyric)}”</div>`;
     if (r.category === "foto") inner += `<img class="photo" src="${esc(r.photo)}" alt="Foto del artista">`;
-    if (r.category === "escucha") inner += `<p class="instr">🎧 La canción está sonando…</p>`;
+    // Ayuda de audio (en modo solo NO hay: rompería el reto de los 10 s).
+    // Si la ayuda se pidió y no sonó, aviso honesto con reintento al toque.
+    if (isHost && r.stage === "open" && !solo) {
+      if (helpKey === "help|" + state.code + "|" + r.startedAt && audioBroken()) {
+        inner += `<div class="announce">⚠️ No se oye</div><button id="btn-audio-play">▶️ Tocar para escuchar</button>`;
+      } else {
+        inner += `<button class="secondary" onclick="playHelp()">▶️ Escuchar la canción</button>`;
+      }
+    }
   }
-  // En modo solo NO hay botón de ayuda: rompería el reto de los 10 s.
-  if (r.category !== "escucha" && isHost && r.stage === "open" && !solo) inner += `<button class="secondary" onclick="playHelp()">Nadie la sabe → escuchar la canción</button>`;
-  if (r.stage === "answer") inner += `<p class="instr">🎤 ${esc(r.answererName || "")} está respondiendo…</p>`;
-  if (r.stage === "rival") inner += `<p class="instr">😏 ¡El rival puede robar lo que falte! Que toque su disco.</p>`;
-  if (r.stage === "bench") inner += `<p class="instr">🪑 ¡La banca puede robar lo que quede! Que alguien toque su disco.</p>`;
+  if (r.stage === "answer") inner += `<p class="instr">🎤 ${esc(r.answererName || "")}</p>`;
+  if (r.stage === "rival") inner += `<p class="instr">😏 ¡Robo del rival!</p>`;
+  if (r.stage === "bench") inner += `<p class="instr">🪑 ¡Robo de la banca!</p>`;
   if (r.stage === "done" && r.answers) inner += `<div class="answers">Era <b>${esc(r.answers.title)}</b> — ${esc(r.answers.artist)} (${esc(r.answers.decade)})</div>`;
   return `<div class="card">${inner}</div>`;
 }
@@ -253,8 +383,8 @@ function canBuzz(pv) {
   if (!pv || !pv.round || pv.phase !== "playing" || !pv.me) return false;
   const r = pv.round, me = pv.me;
   if (pv.mode === "solo") {
-    // Solo se puede apretar DENTRO de los 10 s de exposición.
-    return r.stage === "open" && !soloExpired(r);
+    // Solo se puede apretar DENTRO de los 10 s de exposición y del minuto total.
+    return r.stage === "open" && !soloExpired(r) && !soloGameUp(pv);
   }
   if (r.stage === "open") return me.status === "king" || me.status === "challenger";
   if (pv.mode === "nojudge") return false;
@@ -268,25 +398,27 @@ function discHtml(pv) {
   const enabled = canBuzz(pv);
   const cls = me.status === "king" ? "gold" : me.status === "challenger" ? "green" : "";
   const spinning = pv.round && pv.round.stage === "open" ? "spinning" : "";
-  const expiredSolo = pv.mode === "solo" && pv.round && soloExpired(pv.round);
-  return `<div class="disc-wrap"><button class="disc ${cls} ${spinning}" id="disc" ${enabled ? "" : "disabled"}><span class="label">${esc(me.name)}</span></button></div>
-  <p class="instr">${enabled ? "¡Toca tu disco si la sabes!" : expiredSolo ? "⏰ ¡Se acabó el tiempo!" : pv.round && pv.round.stage === "answer" ? "Alguien ya tocó su disco…" : "Espera tu momento…"}</p>`;
+  const expiredSolo = pv.mode === "solo" && pv.round && (soloExpired(pv.round) || soloGameUp(pv));
+  return `<div class="disc-wrap"><button class="disc ${cls} ${spinning}" id="disc" ${enabled ? "" : "disabled"}><span class="label">${esc(me.name)}</span></button></div>${expiredSolo ? `<p class="instr">⏰</p>` : ""}`;
 }
 
 // Panel de opción múltiple del modo solo: llega solo a quien apretó el disco.
+// Muestra SOLO la(s) pregunta(s) de la categoría (Escucha: 3; Letra: título;
+// Foto: artista) — el servidor solo manda las opciones de esas partes.
 // Las elecciones viven en quizChoices (fuera del DOM) para sobrevivir al render.
 function quizPanelHtml(pv) {
   if (!pv || pv.mode !== "solo" || !pv.round || !pv.round.options || pv.round.stage !== "answer" || !pv.me || pv.round.answererId !== pv.me.id) return "";
   const key = "q" + pv.round.startedAt;
   if (quizKey !== key) { quizKey = key; quizChoices = {}; }
-  const labels = { title: "🎵 ¿Cuál es el título?", artist: "🎤 ¿Quién la canta?", decade: "📅 ¿De qué década es?" };
-  let html = `<div class="card"><h2>Responde las tres partes</h2>`;
-  for (const part of ["title", "artist", "decade"]) {
+  const labels = { title: "🎵 Título", artist: "🎤 Artista", decade: "📅 Década" };
+  const parts = ["title", "artist", "decade"].filter((p) => Array.isArray(pv.round.options[p]));
+  let html = `<div class="card">`;
+  for (const part of parts) {
     html += `<p class="quiz-label">${labels[part]}</p><div class="part-btns">` + pv.round.options[part].map((o) =>
       `<button class="part-btn opt ${quizChoices[part] === o ? "on" : ""}" data-part="${part}" data-opt="${esc(o)}">${esc(o)}</button>`).join("") + `</div>`;
   }
-  const ready = ["title", "artist", "decade"].every((p) => quizChoices[p]);
-  html += `<button class="green" id="btn-quiz-confirm" ${ready ? "" : "disabled"}>Confirmar respuestas</button></div>`;
+  const ready = parts.length > 0 && parts.every((p) => quizChoices[p]);
+  html += `<button class="green" id="btn-quiz-confirm" ${ready ? "" : "disabled"}>Confirmar</button></div>`;
   return html;
 }
 function wireQuiz(token) {
@@ -300,19 +432,28 @@ function wireQuiz(token) {
   };
 }
 
-// Pantalla final del modo solo: resultado, tiempo total y récords nuevos.
+// Pantalla final del modo solo: se acabó el minuto. Marcador del reto:
+// respuestas correctas X de Y intentadas (por pregunta) y puntos logrados.
 function newRecordsHtml(st) {
   if (!st.newRecords || !st.newRecords.length) return "";
   let items = "";
   for (const r of st.newRecords) {
     if (r.type === "streak") items += `<p>🔥 ¡Nuevo récord de racha: <b>${r.value}</b> aciertos seguidos!</p>`;
     if (r.type === "game" && r.mostCorrect != null) items += `<p>🎯 ¡Nuevo récord de aciertos en una partida: <b>${r.mostCorrect}</b>!</p>`;
-    if (r.type === "game" && r.fastestTime != null) items += `<p>⏱️ ¡Nuevo récord de tiempo a 20 puntos: <b>${fmtTime(r.fastestTime)}</b>!</p>`;
   }
   return items ? `<div class="card center"><h2>🏆 ¡Implantaste un récord!</h2>${items}</div>` : "";
 }
 function finishedSoloHtml(st) {
-  return `<div class="card center"><h2>🏆 ¡Llegaste a 20 puntos!</h2><p class="instr">Tiempo total: <b>${fmtTime(st.elapsedMs)}</b></p></div>` + newRecordsHtml(st);
+  const res = st.soloResult || [];
+  const mine = st.me ? res.find((x) => x.id === st.me.id) : null;
+  let lines = "";
+  if (res.length <= 1) {
+    const m = mine || res[0];
+    if (m) lines = `<p class="instr">✅ <b>${m.correct}</b> de <b>${m.attempted}</b> correctas</p><p class="instr">⭐ <b>${m.points}</b> puntos</p>`;
+  } else {
+    lines = res.map((m) => `<p class="instr">${esc(m.name)}: ✅ <b>${m.correct}</b> de <b>${m.attempted}</b> · ⭐ <b>${m.points}</b></p>`).join("");
+  }
+  return `<div class="card center"><h2>⏰ ¡Tiempo!</h2>${lines}</div>` + newRecordsHtml(st);
 }
 
 // Marcador de batalla (mejor de 5) para pantalla principal y juez.
@@ -321,7 +462,7 @@ function battleLineHtml(st) {
   if (!d) return "";
   const kw = (d.songsWon && d.songsWon[st.kingId]) || 0;
   const cw = (d.songsWon && d.songsWon[st.challengerId]) || 0;
-  return `<p class="center">Batalla: ${esc(d.kingName || "")} <b>${kw} — ${cw}</b> ${esc(d.challengerName || "")} · Canción ${d.songNumber}${d.songNumber <= 5 ? " de 5" : ""}${d.tiebreak ? " · ⚡ DESEMPATE" : ""}</p>`;
+  return `<p class="center">⚔️ ${esc(d.kingName || "")} <b>${kw} — ${cw}</b> ${esc(d.challengerName || "")} · Canción ${d.songNumber}${d.songNumber <= 5 ? " de 5" : ""}${d.tiebreak ? " · ⚡ DESEMPATE" : ""}</p>`;
 }
 
 function renderPlayer() {
@@ -329,13 +470,16 @@ function renderPlayer() {
   const me = pv.me;
   let html = `<h1>Music <span class="gold">King</span> 👑</h1>`;
   if (pv.announcement) html += `<div class="announce">${esc(pv.announcement)}</div>`;
-  html += `<div class="mypoints"><div class="lbl">Llevas</div><div class="num">${me.points}</div><div class="lbl">puntos · Te faltan ${me.toWin} para ganar</div></div>`;
+  html += `<div class="mypoints"><div class="num">${me.points}</div><div class="lbl">${pv.mode === "solo" ? "puntos" : `puntos · Te faltan ${me.toWin} para ganar`}</div></div>`;
   if (pv.phase === "lobby") {
     html += `<div class="card center"><h2>Ya estás dentro ✅</h2><p>La partida la empieza el anfitrión desde la pantalla principal.</p><p>Jugadores en la sala: <b>${pv.playerCount}</b></p></div>`;
   } else if (pv.phase === "finished") {
     html += pv.mode === "solo" ? finishedSoloHtml(pv) : `<div class="card center"><h2>🏆 Ganó ${esc(pv.winner || "")}</h2></div>`;
   } else {
-    if (pv.mode === "solo" && pv.startedAt) html += `<p class="center">⏱️ Tiempo de partida: <b>${fmtTime(Date.now() - pv.startedAt)}</b> · Canción ${pv.solo ? pv.solo.songNumber : ""}</p>`;
+    // Durante la partida, lo esencial y en grande: la cuenta del minuto (solo),
+    // el reto, el disco y los puntos propios.
+    if (pv.mode === "solo" && pv.solo && pv.solo.endsAt) html += `<div class="big-timer">⏱️ ${fmtTime(Math.max(0, pv.solo.endsAt - Date.now()))}</div>`;
+    if (pv.mode !== "solo") html += battleLineHtml(pv);
     html += challengeHtml(pv.round, false);
     html += discHtml(pv);
     html += quizPanelHtml(pv);
@@ -354,7 +498,7 @@ function renderPlayer() {
     }
     html += `</div>`;
   }
-  html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(pv.standings)}</div>`;
+  if (pv.phase !== "playing") html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(pv.standings)}</div>`;
   html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
   app.innerHTML = html;
   const leave = document.getElementById("btn-leave");
@@ -362,6 +506,7 @@ function renderPlayer() {
   const disc = document.getElementById("disc");
   if (disc) disc.onclick = async () => { try { await api("/api/buzz", { code: session.code, token: session.token }); fetchState(); } catch (e) { alert(e.message); } };
   wireQuiz(session.token);
+  wireAudioButtons();
   const rev = document.getElementById("btn-reveal");
   if (rev) rev.onclick = () => { answersRevealed = true; revealKey = confirmKey; render(); };
   if (answersRevealed && revealKey === confirmKey) {
@@ -432,7 +577,7 @@ function renderHost() {
       <button id="btn-mode-nojudge" class="${st.mode === "nojudge" ? "" : "secondary"}">Jugar sin juez (entre dos)</button>
       <button id="btn-mode-solo" class="${st.mode === "solo" ? "" : "secondary"}">Individual ⏱️ (reto de tiempo)</button>
       ${st.mode === "nojudge" ? `<p>Entre dos no hay robo: lo que no sepas se pierde. Y si aprietas y no aciertas nada, <b>pierdes 1 punto</b>.</p>` : ""}
-      ${st.mode === "solo" ? `<p>Individual: una sola persona contra el reloj. Cada reto (audio, letra o foto) se ve/escucha <b>solo 10 segundos</b>; hay que apretar el disco a tiempo y responder la opción múltiple. A 20 puntos, contra el cronómetro y los récords.</p>` : ""}
+      ${st.mode === "solo" ? `<p>Individual: tienes <b>1 minuto</b> en total. Cada reto (audio, letra o foto) se ve/escucha <b>solo 10 segundos</b>; aprieta el disco a tiempo y responde la opción múltiple (Escucha pregunta 3 cosas; Letra, solo el título; Foto, solo el artista). Gana quien haga más respuestas correctas en el minuto.</p>` : ""}
       <h2>Dificultad</h2>
       <button id="btn-diff-baja" class="${st.difficulty === "baja" ? "" : "secondary"}">Baja 🌱</button>
       <button id="btn-diff-media" class="${st.difficulty === "media" ? "" : "secondary"}">Media 🎵</button>
@@ -451,26 +596,23 @@ function renderHost() {
   } else if (st.phase === "finished") {
     html += st.mode === "solo" ? finishedSoloHtml(st) : `<div class="card center"><h2>🏆 ¡${esc(st.winner || "")} es el Music King!</h2></div>`;
   } else if (st.mode === "solo") {
-    html += `<p class="center">Individual ⏱️ · Canción ${st.solo ? st.solo.songNumber : ""} · Dificultad ${st.difficulty} · ⏱️ ${fmtTime(Date.now() - (st.startedAt || Date.now()))}</p>`;
+    // El elemento central del modo: la cuenta regresiva del minuto, en grande.
+    if (st.solo && st.solo.endsAt) html += `<div class="big-timer">⏱️ ${fmtTime(Math.max(0, st.solo.endsAt - Date.now()))}</div>`;
     html += challengeHtml(st.round, true);
     // Disco y opción múltiple del anfitrión-jugador (juega desde esta pantalla)
     if (session.playerToken && st.playerView && st.playerView.me) {
-      html += `<div class="card"><h2>Tu disco, ${esc(st.playerView.me.name)}</h2><div class="mypoints"><div class="num">${st.playerView.me.points}</div><div class="lbl">tus puntos · te faltan ${st.playerView.me.toWin}</div></div>${discHtml(st.playerView)}</div>`;
+      html += `<div class="card"><div class="mypoints"><div class="num">${st.playerView.me.points}</div><div class="lbl">puntos</div></div>${discHtml(st.playerView)}</div>`;
       html += quizPanelHtml(st.playerView);
     }
   } else {
     html += battleLineHtml(st);
-    html += `<p class="center">Modo ${st.mode === "judge" ? "con juez" : "sin juez"} · Dificultad ${st.difficulty}</p>`;
     html += challengeHtml(st.round, true);
-    if (st.round && (st.round.stage === "rival" || st.round.stage === "bench" || st.round.stage === "done")) {
-      html += `<button class="secondary" id="btn-close">Cerrar canción y seguir →</button>`;
-    }
-    if (st.round && st.round.stage === "open") {
-      html += `<button class="secondary" id="btn-close">Nadie la supo → cerrar canción</button>`;
+    if (st.round && (st.round.stage === "rival" || st.round.stage === "bench" || st.round.stage === "done" || st.round.stage === "open")) {
+      html += `<button class="secondary" id="btn-close">⏭️ Siguiente</button>`;
     }
     // Disco del anfitrión-jugador
     if (session.playerToken && st.playerView && st.playerView.me) {
-      html += `<div class="card"><h2>Tu disco, ${esc(st.playerView.me.name)}</h2><div class="mypoints"><div class="num">${st.playerView.me.points}</div><div class="lbl">tus puntos · te faltan ${st.playerView.me.toWin}</div></div>${discHtml(st.playerView)}</div>`;
+      html += `<div class="card"><div class="mypoints"><div class="num">${st.playerView.me.points}</div><div class="lbl">puntos · te faltan ${st.playerView.me.toWin}</div></div>${discHtml(st.playerView)}</div>`;
     }
   }
   html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings)}</div>`;
@@ -502,14 +644,17 @@ function renderHost() {
   if (close) close.onclick = async () => { try { await api("/api/closeSong", { code: session.code, token: session.token }); fetchState(); } catch (e) { alert(e.message); } };
   const disc = document.getElementById("disc");
   if (disc) disc.onclick = async () => { try { await api("/api/buzz", { code: session.code, token: session.playerToken }); fetchState(); } catch (e) { alert(e.message); } };
+  wireAudioButtons();
 }
 
 function render() {
-  if (!session) return renderHome();
+  const snap = captureInputs();
+  if (!session) { renderHome(); restoreInputs(snap); return; }
   if (!state) { app.innerHTML = "<h1>Music <span class='gold'>King</span> 👑</h1><p class='sub'>Cargando…</p>"; return; }
   if (session.role === "host") renderHost();
   else if (session.role === "judge") renderJudge();
   else renderPlayer();
+  restoreInputs(snap);
 }
 
 if (session) startPolling(); else renderHome();
