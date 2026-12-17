@@ -5,8 +5,11 @@ const app = document.getElementById("app");
 const audio = document.getElementById("audio");
 
 // Versión del cliente: se muestra discreta al pie de la pantalla de modos y
-// DEBE coincidir con el ?v= de index.html (se suben juntos en cada despliegue).
-const CLIENT_VERSION = "v20261217-4";
+// de la pantalla final, y DEBE coincidir con el ?v= de index.html y con el
+// SERVER_VERSION del servidor (src/game.js): se suben juntos en cada
+// despliegue. Si el servidor anuncia otra versión, este cliente está viejo
+// (caché del teléfono) y la app se recarga sola una vez (checkServerVersion).
+const CLIENT_VERSION = "v20261217-5";
 
 // ---------- storage blindado ----------
 // TODO acceso a localStorage va envuelto en try/catch: un webview que lanza
@@ -191,8 +194,31 @@ function shareLink() {
   return base + "?sala=" + (session ? session.code : "");
 }
 
-async function api(path, body) {
-  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+// ---------- fetch con TIMEOUT (el atorón del 2026-12-17) ----------
+// En la v4 NINGÚN fetch tenía timeout: si la red del iPhone dejaba una
+// petición colgada (ni resuelve ni rechaza — pasa con el webview al
+// pestañear la conexión), el envío del quiz quedaba en «Enviando…» para
+// siempre (quizSending/mSending clavados, botones muertos), y un /api/state
+// colgado mataba el polling SIN banner, porque el catch jamás corría: la
+// pantalla se congelaba con el servidor ya avanzado. Reproducido en el
+// harness con peticiones que nunca se asientan. Desde aquí TODA petición
+// pasa por fetchT: a los 5 s se aborta y el fallo fluye por los cauces
+// visibles de siempre (error en el panel, banner de conexión, reintento).
+const FETCH_TIMEOUT_MS = 5000;
+function fetchT(url, init, timeoutMs) {
+  let ctl = null;
+  try { if (typeof AbortController !== "undefined") ctl = new AbortController(); } catch { ctl = null; }
+  if (!ctl) return fetch(url, init); // webview sin AbortController: como antes
+  const t = setTimeout(() => { try { ctl.abort(); } catch { /* ya abortado */ } }, timeoutMs || FETCH_TIMEOUT_MS);
+  const done = () => clearTimeout(t);
+  return fetch(url, { ...(init || {}), signal: ctl.signal }).then(
+    (r) => { done(); return r; },
+    (e) => { done(); throw e; }
+  );
+}
+
+async function api(path, body, timeoutMs) {
+  const r = await fetchT(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) }, timeoutMs);
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || "Error");
   return j;
@@ -200,12 +226,44 @@ async function api(path, body) {
 
 let lastPlayerView = null; // {code, view}: última vista de jugador buena del anfitrión
 let pollErrorShown = false; // el aviso de conexión del polling ya está pintado
+
+// ---------- handshake de versión cliente/servidor (anti-caché) ----------
+// La noche del 2026-12-17 el teléfono de Luis mostró a la vez audio mudo
+// desde la 2ª canción, el salón viejo (el servidor SÍ tenía su récord de 9)
+// y el atorón otra vez: el patrón completo de un cliente VIEJO en caché al
+// que ninguna corrección del día le llegó. El servidor anuncia su versión
+// en cada estado y en /api/records; si difiere de CLIENT_VERSION, este
+// cliente está viejo: la app se recarga SOLA una vez a la URL con ?v=
+// nuevo, anunciándolo («Actualizando a la versión nueva…»). La marca en
+// storage evita el bucle infinito: si tras recargar seguimos viejos (el
+// webview se aferra a su caché), no se vuelve a recargar — se deja un
+// aviso persistente pidiendo cerrar la pestaña y abrir el link de nuevo.
+let updateReloadTried = false;
+let stickyVersionNotice = ""; // versión nueva anunciada sin recargar (anti-bucle): se repinta tras cada render
+function checkServerVersion(v) {
+  if (!v || typeof v !== "string") return false;
+  if (v === CLIENT_VERSION) { storageSet("mk-update-to", ""); stickyVersionNotice = ""; return false; }
+  if (updateReloadTried || storageGet("mk-update-to") === v) {
+    stickyVersionNotice = v;
+    entryError("Hay una versión nueva del juego y tu teléfono no la cargó. Cierra esta pestaña y abre el link del juego otra vez.");
+    return false;
+  }
+  updateReloadTried = true;
+  storageSet("mk-update-to", v);
+  try { clearInterval(pollTimer); } catch { /* sin polling */ }
+  app.innerHTML = `<h1>Music <span class="gold">King</span> 👑</h1><p class="ask">Actualizando a la versión nueva…</p><p class="version">${esc(v)}</p>`;
+  setTimeout(() => {
+    try { window.location.href = window.location.pathname + "?v=" + Date.now(); } catch { /* sin location */ }
+  }, 700);
+  return true; // actualizando: quien llamó debe NO pintar nada encima
+}
+
 async function fetchState() {
   if (!session) return;
   try {
     const role = session.role;
     const token = session.token;
-    const r = await fetch(`/api/state?code=${encodeURIComponent(session.code)}&role=${role}&token=${encodeURIComponent(token)}`);
+    const r = await fetchT(`/api/state?code=${encodeURIComponent(session.code)}&role=${role}&token=${encodeURIComponent(token)}`);
     if (!r.ok) { // sesión inválida o sala expirada en el servidor: se aterriza
       // en el inicio con aviso, UNA sola vez y sin bucle (sin sesión ya no hay
       // polling que repinte nada).
@@ -213,6 +271,9 @@ async function fetchState() {
       return;
     }
     state = await r.json();
+    // Cliente viejo en caché: se anuncia la actualización y NO se pinta
+    // nada más encima — la recarga llega en ~700 ms.
+    if (checkServerVersion(state && state.serverVersion)) return;
     // Nota 9: si la partida solo terminó, se guardan sus canciones para
     // excluirlas de la siguiente partida de este jugador.
     if (state.phase === "finished" && state.mode === "solo" && state.playedSongIds) rememberPlayedSongs(state.playedSongIds);
@@ -222,7 +283,7 @@ async function fetchState() {
     // la pantalla principal se pinta igual.
     if (session.role === "host" && session.playerToken) {
       try {
-        const rp = await fetch(`/api/state?code=${encodeURIComponent(session.code)}&role=player&token=${encodeURIComponent(session.playerToken)}`);
+        const rp = await fetchT(`/api/state?code=${encodeURIComponent(session.code)}&role=player&token=${encodeURIComponent(session.playerToken)}`);
         if (rp.ok) state.playerView = await rp.json();
       } catch { /* la vista de jugador es opcional: jamás bloquea el estado */ }
       if (state.playerView) lastPlayerView = { code: session.code, view: state.playerView };
@@ -329,7 +390,8 @@ let helpAudioCache = "";
 
 function trackPlay(key) {
   audioHealth = { key, phase: "pending", since: Date.now(), progressAt: 0 };
-  const p = audio.play();
+  let p = null;
+  try { p = audio.play(); } catch { audioHealth.phase = "bad"; tickUpdate(); return; }
   if (p && typeof p.catch === "function") {
     p.catch(() => {
       if (audioHealth.key === key) { audioHealth.phase = "bad"; tickUpdate(); }
@@ -381,17 +443,39 @@ function wireAudioButtons() {
   };
 }
 
+// Identidad de audio de la ronda: ÚNICA por ronda/pregunta. La v4 componía
+// la clave con el songNumber de duelo/solo — pero en el Maratón room.solo
+// es null y la clave quedaba IDÉNTICA para todas las preguntas de Escucha
+// (código|categoría|stage): la 2ª pregunta de Escucha nunca recibía src ni
+// play() y el silencio era determinista en cualquier navegador (probado
+// con el mock grabador: pregunta 4 y 7, cero asignaciones de src). El
+// startedAt de la ronda — que el servidor cambia en CADA ronda/pregunta —
+// hace la identidad inconfundible; se conserva el resto de la firma.
+function roundAudioKey(r) {
+  return state.code + "|" + (r.startedAt || "") + "|" + (state.duel ? state.duel.songNumber : "") + "|" + (state.solo ? state.solo.songNumber : "") + "|" + (state.marathon ? state.marathon.questionNumber : "") + "|" + r.category + "|" + JSON.stringify(state.duel && state.duel.duelPoints) + "|" + r.stage;
+}
+// Arranque COMPLETO de la ronda: src nuevo + load() + play(), aunque la
+// firma «pareciera» la misma. La v4 asignaba el src y llamaba play() sin
+// load(): en iOS Safari ese play() llegaba desde un tick de polling (sin
+// gesto vigente — la 1ª canción suena porque viene pegada al toque de
+// «¡A jugar!») y moría rechazado desde la 2ª Escucha (probado con el mock
+// en modo iOS estricto: canciones 4 y 7, play rechazado, cero load()).
+function startRoundAudio(r, key) {
+  currentSongKey = key;
+  audio.src = r.previewUrl;
+  if (typeof audio.load === "function") { try { audio.load(); } catch { /* sin load: play lo intenta */ } }
+  trackPlay(key);
+}
+
 function handleAudio() {
   if (!session || session.role !== "host" || !state || !state.round) { audio.pause(); audioHealth.phase = "idle"; return; }
   const r = state.round;
-  const key = state.code + "|" + (state.duel ? state.duel.songNumber : "") + "|" + (state.solo ? state.solo.songNumber : "") + "|" + r.category + "|" + JSON.stringify(state.duel && state.duel.duelPoints) + "|" + r.stage;
+  const key = roundAudioKey(r);
   if (r.category === "escucha" && r.stage === "open" && r.previewUrl) {
     if (state.mode === "solo" && soloExpired(r)) {
       audio.pause(); // el reto de escucha dura máximo 10 s, aunque el preview dure 30
     } else if (currentSongKey !== key) {
-      currentSongKey = key;
-      audio.src = r.previewUrl;
-      trackPlay(key);
+      startRoundAudio(r, key);
     }
   } else if (r.stage === "answer") {
     audio.pause(); // el buzz pausa la música
@@ -399,11 +483,47 @@ function handleAudio() {
     if (!helpPlaying) audio.pause();
   }
 }
+// Recuperación por gesto: si el navegador bloqueó el play() automático de
+// la ronda vigente (iOS sin gesto reciente), el SIGUIENTE toque del
+// jugador — donde sea: el disco, una opción, un botón — reintenta el
+// arranque completo de ESA ronda, porque el toque SÍ trae el gesto que
+// iOS exige. Idempotente: si ya está sonando de verdad, no toca nada. No
+// revive rondas que no deben sonar (buzz/answer, reto expirado, letra/foto
+// sin ayuda) y respeta el indicador honesto: si ni con gesto arranca, la
+// salud queda en «bad» y el aviso «⚠️ No se oye» sigue mandando.
+function ensureRoundAudio() {
+  try {
+    if (!session || session.role !== "host" || !state || !state.round) return;
+    const r = state.round;
+    if (r.category !== "escucha" || r.stage !== "open" || !r.previewUrl) return;
+    if (state.mode === "solo" && soloExpired(r)) return;
+    const key = roundAudioKey(r);
+    if (currentSongKey !== key || !audioReallyPlaying()) startRoundAudio(r, key);
+  } catch { /* el audio nunca bloquea la pantalla ni el toque */ }
+}
+
+// ---------- puntero: ni reconstruir bajo el dedo, ni audio sin gesto ----------
+// pointerDownNow cumple dos cosas:
+// 1) render() NO reconstruye #app mientras un dedo está apoyado: si el nodo
+//    tocado se reemplaza entre el pointerdown y el click, iOS DESCARTA el
+//    click y el toque se pierde (la otra cara del atorón). La reconstrucción
+//    se aplaza unos ms al soltar; el estado sigue en el servidor y el
+//    siguiente tick la pinta igual.
+// 2) Al bajar el dedo se reintenta el audio de la ronda (ensureRoundAudio):
+//    el gesto vigente es justo lo que iOS pide para dejar sonar.
+let pointerDownNow = false;
+let renderDeferred = false;
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("pointerdown", () => { pointerDownNow = true; ensureRoundAudio(); }, true);
+  document.addEventListener("pointerup", () => { pointerDownNow = false; }, true);
+  document.addEventListener("pointercancel", () => { pointerDownNow = false; }, true);
+}
 function playHelp() {
   if (state && state.round && state.round.previewUrl) {
     helpPlaying = true;
     helpKey = "help|" + state.code + "|" + state.round.startedAt;
     audio.src = state.round.previewUrl;
+    if (typeof audio.load === "function") { try { audio.load(); } catch { /* sin load */ } }
     trackPlay(helpKey);
     setTimeout(() => { helpPlaying = false; }, 31000);
   }
@@ -637,15 +757,19 @@ function errMsg(e) { return e && e.message ? e.message : "error inesperado"; }
 // solo. Con el nombre ya conocido (paso 1) se aterriza en la pantalla previa
 // de un botón. onStep avisa en qué paso va, para el progreso del botón.
 async function createSoloRoom(name, onStep) {
+  // La cadena de entrada usa un timeout LARGO (30 s): su guardia visible es
+  // el watchdog de 6 s («Esto está tardando demasiado» + Reintentar), que
+  // debe ganar siempre al aborto de transporte; los 30 s son solo el
+  // respaldo para que ni esta cadena quede colgada para siempre.
   if (onStep) onStep("create");
-  const out = await api("/api/create", {});
+  const out = await api("/api/create", {}, 30000);
   session = { role: "host", code: out.code, token: out.hostToken, name };
   if (onStep) onStep("join");
-  const joined = await api("/api/hostJoin", { code: out.code, hostToken: out.hostToken, name });
+  const joined = await api("/api/hostJoin", { code: out.code, hostToken: out.hostToken, name }, 30000);
   session.playerToken = joined.token;
   saveSession();
   if (onStep) onStep("mode");
-  await api("/api/setMode", { code: out.code, hostToken: out.hostToken, mode: "solo" });
+  await api("/api/setMode", { code: out.code, hostToken: out.hostToken, mode: "solo" }, 30000);
 }
 async function startQuickSolo(name) {
   const btn = document.getElementById("btn-quick-solo");
@@ -695,7 +819,7 @@ function renderPrevia() {
     entryProgress(btn, "Preparando…");
     armEntryWatchdog(btn, label);
     try {
-      await api("/api/start", { code: session.code, hostToken: session.token, variant, excludeIds: lastGameSongIds() });
+      await api("/api/start", { code: session.code, hostToken: session.token, variant, excludeIds: lastGameSongIds() }, 30000);
       disarmEntryWatchdog();
       clearEntryError();
       quickPrevia = false;
@@ -712,22 +836,36 @@ function renderPrevia() {
   wireEntryRetry();
 }
 
-// Salón de récords del modo solo (global, vive en el servidor).
+// Salón de récords del modo solo (global, vive en el servidor). Se pide al
+// pintar la pantalla de modos Y la de fin de partida. La v4 capturaba el
+// nodo ANTES del await y escribía la respuesta en él: si la pantalla se
+// reconstruía mientras el fetch volaba (pasaba al navegar entre pasos), la
+// respuesta caía en un nodo desprendido y la tarjeta visible se quedaba en
+// «Cargando…» o con el salón viejo para siempre — así vio Luis el 6 cuando
+// el servidor ya tenía su 9 (probado en el harness). Ahora el nodo se
+// RE-LEE al escribir y una guarda de secuencia descarta respuestas viejas.
+let recordsSeq = 0;
 async function loadRecords() {
-  const el = document.getElementById("records-card");
-  if (!el) return;
+  if (!document.getElementById("records-card")) return;
+  const seq = ++recordsSeq;
   const empty = `<h2>🏆 Récords — Individual</h2><p>Sé el primero en implantar un récord.</p>`;
+  const write = (html) => {
+    if (seq !== recordsSeq) return; // llegó una respuesta vieja: manda la última pedida
+    const el = document.getElementById("records-card"); // re-leer: la pantalla pudo reconstruirse
+    if (el) el.innerHTML = html;
+  };
   try {
-    const r = await fetch("/api/records");
+    const r = await fetchT("/api/records");
     if (!r.ok) throw new Error("records");
     const rec = await r.json();
-    if (!rec.bestStreak && !rec.mostCorrect && !rec.mostMarathon) { el.innerHTML = empty; return; }
+    checkServerVersion(rec && rec.serverVersion);
+    if (!rec.bestStreak && !rec.mostCorrect && !rec.mostMarathon) { write(empty); return; }
     const row = (label, e, fmt) => e ? `<p>${label}: <b>${fmt ? fmt(e.value) : e.value}</b> — ${esc(e.name)}</p>` : `<p>${label}: todavía nadie</p>`;
-    el.innerHTML = `<h2>🏆 Récords — Individual</h2>` +
+    write(`<h2>🏆 Récords — Individual</h2>` +
       row("🔥 Racha más larga de aciertos seguidos", rec.bestStreak) +
       row("🎯 Más aciertos en una partida", rec.mostCorrect) +
-      row("🏃 Más aciertos en un maratón", rec.mostMarathon);
-  } catch { el.innerHTML = empty; }
+      row("🏃 Más aciertos en un maratón", rec.mostMarathon));
+  } catch { write(empty); }
 }
 
 function standingsTable(st, mode) {
@@ -833,15 +971,46 @@ function canBuzz(pv) {
   return false;
 }
 
+// ---------- HUD fijo de la pantalla de juego (nota 2, precisión de Luis) ----------
+// «El contador general debe estar siempre en la pantalla del lado superior
+// derecho. Los puntos que llevas en la pantalla baja izquierda.» Dos
+// pastillas FIJAS (position: fixed, pointer-events: none para no estorbar
+// ningún toque), visibles siempre — también con el quiz abierto y aunque
+// la página tuviera scroll: arriba a la derecha el contador general del
+// modo (timed: el reloj de los 2:00; maratón: vidas + nº de pregunta) y
+// abajo a la izquierda los puntos propios (maratón: los aciertos).
+// tickUpdate los actualiza EN SITIO, sin reconstruir la pantalla.
+function hudTexts(pv) {
+  if (!pv || pv.mode !== "solo") return null;
+  if (pv.variant === "marathon") {
+    const m = pv.marathon || { lives: 3, questionNumber: 1 };
+    const hearts = "❤️".repeat(Math.max(0, m.lives)) + "🖤".repeat(Math.max(0, 3 - m.lives));
+    return { clock: `${hearts} · P${m.questionNumber}`, points: pv.me ? `✅ ${pv.me.points} aciertos` : "" };
+  }
+  if (pv.solo && pv.solo.endsAt) {
+    return { clock: "⏱️ " + fmtTime(Math.max(0, pv.solo.endsAt - Date.now())), points: pv.me ? `⭐ ${pv.me.points} pts` : "" };
+  }
+  return null;
+}
+function hudHtml(pv) {
+  const t = hudTexts(pv);
+  if (!t) return "";
+  return `<div class="hud hud-tr" id="hud-clock">${t.clock}</div><div class="hud hud-bl" id="hud-points">${t.points}</div>`;
+}
+
 function discHtml(pv) {
   const me = pv.me;
   const enabled = canBuzz(pv);
   const cls = me.status === "king" ? "gold" : me.status === "challenger" ? "green" : "";
   const spinning = pv.round && pv.round.stage === "open" ? "spinning" : "";
+  // Con el quiz abierto (stage answer) el disco se encoge a miniatura: la
+  // pantalla de juego debe caber en UNA pantalla de teléfono sin subir ni
+  // bajar (nota 2) y el panel de preguntas manda.
+  const mini = pv.round && pv.round.stage === "answer" ? "mini" : "";
   const expiredSolo = pv.mode === "solo" && pv.round && (soloExpired(pv.round) || soloGameUp(pv));
   // La nota ⏰ existe siempre (oculta si no expiró): tickUpdate la muestra en
   // sitio al cumplirse los 10 s, sin reconstruir la pantalla ni recrear el disco.
-  return `<div class="disc-wrap"><button class="disc ${cls} ${spinning}" id="disc" ${enabled ? "" : "disabled"}><span class="label">${esc(me.name)}</span></button></div><p class="instr${expiredSolo ? "" : " hidden"}" id="disc-expired-note">⏰</p>`;
+  return `<div class="disc-wrap"><button class="disc ${cls} ${spinning} ${mini}" id="disc" ${enabled ? "" : "disabled"}><span class="label">${esc(me.name)}</span></button></div><p class="instr${expiredSolo ? "" : " hidden"}" id="disc-expired-note">⏰</p>`;
 }
 
 // Panel de opción múltiple del modo solo timed: llega solo a quien apretó
@@ -885,6 +1054,7 @@ function wireQuiz(token) {
     try {
       await api("/api/confirm", { code: session.code, token, choices: quizChoices });
       quizSending = false;
+      render(); // el botón se rehabilita YA, sin esperar al siguiente estado
       fetchState();
     } catch (e) {
       quizSending = false;
@@ -926,6 +1096,7 @@ function wireMarathon(token) {
       try {
         await api("/api/answer", { code: session.code, token, choice: b.dataset.opt, startedAt: state && state.round ? state.round.startedAt : undefined });
         mSending = false;
+        render(); // las opciones se rehabilitan YA, sin esperar al siguiente estado
         fetchState();
       } catch (e) {
         mSending = false;
@@ -960,7 +1131,12 @@ function finishedSoloHtml(st) {
     lines = res.map((m) => `<p class="instr">${esc(m.name)}: ✅ <b>${m.correct}</b> de <b>${m.attempted}</b> · ⭐ <b>${m.points}</b></p>`).join("");
   }
   const title = st.variant === "marathon" ? "🏃 ¡Fin del maratón!" : "⏰ ¡Tiempo!";
-  return `<div class="card center"><h2>${title}</h2>${lines}</div>` + newRecordsHtml(st);
+  // La final también trae el salón (renderNow lo refresca con loadRecords
+  // al pintarla) y el sello de versión: si el teléfono trae un cliente
+  // viejo, el sello lo delata en la pantalla donde Luis mira sus récords.
+  return `<div class="card center"><h2>${title}</h2>${lines}</div>` + newRecordsHtml(st) +
+    `<div class="card" id="records-card"><h2>🏆 Récords — Individual</h2><p>Cargando…</p></div>` +
+    `<p class="version">${CLIENT_VERSION}</p>`;
 }
 
 // Marcador de batalla (mejor de 5) para pantalla principal y juez.
@@ -976,12 +1152,14 @@ function renderPlayer() {
   const pv = state;
   const me = pv.me;
   let html = `<h1>Music <span class="gold">King</span> 👑</h1>`;
+  html += entrySlotHtml();
+  if (pv.phase === "playing") html += hudHtml(pv);
   if (pv.announcement) html += `<div class="announce">${esc(pv.announcement)}</div>`;
   html += `<div class="mypoints"><div class="num" id="my-points-num">${me.points}</div><div class="lbl" id="my-points-lbl">${pv.mode === "solo" ? "puntos" : `puntos · Te faltan ${me.toWin} para ganar`}</div></div>`;
   if (pv.phase === "lobby") {
     html += `<div class="card center"><h2>Ya estás dentro ✅</h2><p>La partida la empieza el anfitrión desde la pantalla principal.</p><p>Jugadores en la sala: <b>${pv.playerCount}</b></p></div>`;
   } else if (pv.phase === "finished") {
-    html += pv.mode === "solo" ? finishedSoloHtml(pv) : `<div class="card center"><h2>🏆 Ganó ${esc(pv.winner || "")}</h2></div>`;
+    html += pv.mode === "solo" ? finishedSoloHtml(pv) : `<div class="card center"><h2>🏆 Ganó ${esc(pv.winner || "")}</h2><p class="version">${CLIENT_VERSION}</p></div>`;
     html += `<div class="card center"><button class="secondary" id="btn-leave">Salir</button></div>`;
   } else if (pv.mode === "solo" && pv.variant === "marathon") {
     // Quiz Maratón: sin reloj total y sin disco — la pregunta con su
@@ -1035,9 +1213,10 @@ function renderPlayer() {
 function renderJudge() {
   const st = state;
   let html = `<h1>Music <span class="gold">King</span> 👑</h1><p class="sub">Vista del juez ⚖️ · Sala ${esc(st.code)}</p>`;
+  html += entrySlotHtml();
   if (st.announcement) html += `<div class="announce">${esc(st.announcement)}</div>`;
   if (st.phase === "lobby") html += `<div class="card center"><h2>Sala en espera</h2><p>Jugadores: <b>${st.playerCount}</b>. El anfitrión empieza la partida.</p></div>`;
-  else if (st.phase === "finished") html += `<div class="card center"><h2>🏆 Ganó ${esc(st.winner || "")}</h2></div><div class="card center"><button class="secondary" id="btn-leave">Salir</button></div>`;
+  else if (st.phase === "finished") html += `<div class="card center"><h2>🏆 Ganó ${esc(st.winner || "")}</h2><p class="version">${CLIENT_VERSION}</p></div><div class="card center"><button class="secondary" id="btn-leave">Salir</button></div>`;
   else {
     html += battleLineHtml(st);
     html += challengeHtml(st.round, false);
@@ -1079,7 +1258,9 @@ function renderJudge() {
 function renderHost() {
   const st = state;
   let html = `<h1>Music <span class="gold">King</span> 👑</h1><p class="sub">Pantalla principal · Sala</p><div class="code">${esc(st.code)}</div>`;
-  html += `<p class="center">Código de juez: <span class="code small">${esc(st.judgeCode || "")}</span></p>`;
+  html += `<p class="center judge-line">Código de juez: <span class="code small">${esc(st.judgeCode || "")}</span></p>`;
+  html += entrySlotHtml();
+  if (st.phase === "playing" && st.playerView) html += hudHtml(st.playerView);
   if (st.announcement) html += `<div class="announce">${esc(st.announcement)}</div>`;
   if (st.phase === "lobby") {
     const minPlayers = st.mode === "solo" ? 1 : 2;
@@ -1105,7 +1286,7 @@ function renderHost() {
     }
     html += `<button id="btn-start" class="green" ${st.playerCount < minPlayers ? "disabled" : ""}>${st.mode === "solo" ? "¡A jugar! 🎲 Primera canción" : "¡A jugar! 🎲 Sorteo y primer duelo"}</button>`;
   } else if (st.phase === "finished") {
-    html += st.mode === "solo" ? finishedSoloHtml(st) : `<div class="card center"><h2>🏆 ¡${esc(st.winner || "")} es el Music King!</h2></div>`;
+    html += st.mode === "solo" ? finishedSoloHtml(st) : `<div class="card center"><h2>🏆 ¡${esc(st.winner || "")} es el Music King!</h2><p class="version">${CLIENT_VERSION}</p></div>`;
     html += `<div class="card center"><button class="green" id="btn-again">${st.mode === "solo" ? "🔁 Volver a intentarlo" : "🔁 Otra partida"}</button><button class="secondary" id="btn-leave">Salir</button></div>`;
   } else if (st.mode === "solo" && st.variant === "marathon") {
     // Quiz Maratón en la pantalla principal: el material suena/se ve aquí y
@@ -1208,6 +1389,18 @@ function tickUpdate() {
   // Cuenta regresiva de los 2 minutos (modo solo timed; anfitrión y jugador).
   const bt = document.getElementById("big-timer");
   if (bt && state.solo && state.solo.endsAt) bt.textContent = "⏱️ " + fmtTime(Math.max(0, state.solo.endsAt - Date.now()));
+  // HUD fijo: el contador general (arriba a la derecha) y los puntos
+  // propios (abajo a la izquierda) se actualizan EN SITIO en cada tick.
+  const hc = document.getElementById("hud-clock");
+  const hp = document.getElementById("hud-points");
+  if (hc || hp) {
+    const pvHud = session.role === "player" ? state : state.playerView;
+    const t = pvHud ? hudTexts(pvHud) : null;
+    if (t) {
+      if (hc && hc.textContent !== t.clock) hc.textContent = t.clock;
+      if (hp && t.points && hp.textContent !== t.points) hp.textContent = t.points;
+    }
+  }
   const r = state.round;
   // Cuenta de exposición de 10 s: el número en sitio; al expirar, el cuerpo
   // del reto se oculta y se vacía (una sola vez, en la transición).
@@ -1278,8 +1471,24 @@ function scrollToAnswerZones() {
 }
 
 function render() {
+  // Clase de partida en curso: el CSS compacta la cabecera y los márgenes
+  // para que la pantalla de juego quepa en una pantalla de teléfono.
+  if (app.classList && typeof app.classList.toggle === "function") {
+    try { app.classList.toggle("in-game", Boolean(session && state && state.phase === "playing")); } catch { /* sin classList */ }
+  }
   // Misma firma = misma pantalla: jamás se reconstruye; solo tickUpdate().
   if (lastFullSig !== "" && fullSig() === lastFullSig) { tickUpdate(); return; }
+  // Con un dedo apoyado NO se reconstruye: reemplazar el nodo tocado entre
+  // el pointerdown y el click hace que iOS descarte el click (toque comido
+  // = la otra cara del atorón). Se aplaza al soltar; el estado no se pierde
+  // (vive en el servidor y el siguiente tick pinta lo mismo).
+  if (pointerDownNow && lastFullSig !== "") {
+    if (!renderDeferred) {
+      renderDeferred = true;
+      setTimeout(() => { renderDeferred = false; try { render(); } catch { /* reintenta el polling */ } }, 400);
+    }
+    return;
+  }
   const prevScreen = lastScreenSig;
   renderNow();
   lastFullSig = fullSig(); // se recalcula tras pintar: renderNow puede mover quickPrevia
@@ -1303,6 +1512,14 @@ function renderNow() {
   if (session.role === "host") renderHost();
   else if (session.role === "judge") renderJudge();
   else renderPlayer();
+  // Las pantallas de juego también llevan el banner de conexión: si el
+  // polling está cortado, el aviso se (re)pinta tras cada reconstrucción
+  // (la v4 no tenía el slot en estas vistas y el polling moría en silencio).
+  wireEntryRetry();
+  if (pollErrorShown) entryError("Se cortó la conexión. Reintentando…");
+  if (stickyVersionNotice) entryError("Hay una versión nueva del juego y tu teléfono no la cargó. Cierra esta pestaña y abre el link del juego otra vez.");
+  // La pantalla final del modo solo trae el salón: se refresca al pintarla.
+  if (state && state.phase === "finished" && state.mode === "solo") loadRecords();
   restoreInputs(snap);
 }
 
