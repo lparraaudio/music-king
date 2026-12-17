@@ -14,11 +14,11 @@
 // canción empatada no cuenta para nadie pero consume una de las 5; si tras 5 van
 // empatados en canciones, hay desempate con canciones extra hasta que alguien gane una.
 //
-// Dificultad (room.difficulty: baja|media|alta, por defecto media): filtra el pool
-// de canciones por tier (baja=1, media=1-2, alta=1-3) y elige la variante de letra
-// (lyricEasy/lyric/lyricHard) y de foto (photoEasy/photo/photoHard). Solo las 19
-// originales de la muestra traen variantes; el resto del catálogo usa lyric/photo
-// normales como respaldo en los tres niveles (ver lyricOf/photoOf).
+// Nivel único (decisión de Luis, 2026-12-16): YA NO hay niveles de dificultad.
+// El pool es siempre el catálogo completo (todos los tiers, como era «Alta») y
+// Letra/Foto usan siempre las variantes difíciles (lyricHard/photoHard) cuando
+// la canción las trae — solo las 19 originales de la muestra las traen —, con
+// respaldo a las normales lyric/photo (ver lyricOf/photoOf).
 //
 // Balance de idiomas en vivo: el archivo del catálogo no es 50/50 (61/39), así
 // que el sorteo alterna el idioma de cada canción (room.nextLang) para mantener
@@ -45,7 +45,6 @@ export function soloPartsFor(category) {
   return ["title", "artist", "decade"];
 }
 
-const DIFF_TIERS = { baja: [1], media: [1, 2], alta: [1, 2, 3] };
 const CATEGORIES = ["escucha", "letra", "foto"];
 
 // ---------- aleatoriedad (Web Crypto) ----------
@@ -105,7 +104,6 @@ export function newRoom(code, judgeCode, hostToken) {
     players: [], // {id, name, token, points}
     phase: "lobby", // lobby | playing | finished
     mode: "judge", // judge | nojudge | solo
-    difficulty: "media", // baja | media | alta
     kingId: null,
     challengerId: null,
     queue: [], // ids en la banca, en orden
@@ -131,16 +129,15 @@ function getPlayer(room, id) {
   return room.players.find((p) => p.id === id) || null;
 }
 
-function songPool(room) {
-  const tiers = DIFF_TIERS[room.difficulty] || DIFF_TIERS.media;
-  return SONGS.filter((s) => tiers.includes(s.tier));
+function songPool() {
+  return SONGS; // nivel único: siempre el catálogo completo
 }
 
 function pickSong(room) {
-  const pool = songPool(room);
+  const pool = songPool();
   let free = pool.filter((s) => !room.usedSongIds.includes(s.id));
   if (!free.length) {
-    // Se acabó el pool de esta dificultad: se recicla solo ese pool.
+    // Se acabó el catálogo dentro de la partida: se recicla completo.
     const poolIds = new Set(pool.map((s) => s.id));
     room.usedSongIds = room.usedSongIds.filter((id) => !poolIds.has(id));
     free = pool;
@@ -406,10 +403,11 @@ function playerStatus(room, p) {
   return "bench";
 }
 
-// Las variantes solo existen en las 19 originales; en el resto del catálogo se
-// cae a la letra/foto normales en los tres niveles (nunca se sirve undefined).
-const lyricOf = (song, diff) => (diff === "baja" ? song.lyricEasy : diff === "alta" ? song.lyricHard : song.lyric) || song.lyric;
-const photoOf = (song, diff) => (diff === "baja" ? song.photoEasy : diff === "alta" ? song.photoHard : song.photo) || song.photo;
+// Nivel único difícil: siempre la variante difícil cuando la canción la trae
+// (solo las 19 originales); el resto del catálogo cae a la letra/foto normales
+// (nunca se sirve undefined).
+const lyricOf = (song) => song.lyricHard || song.lyric;
+const photoOf = (song) => song.photoHard || song.photo;
 
 export function publicState(room, role, requester) {
   const standings = [...room.players]
@@ -426,7 +424,6 @@ export function publicState(room, role, requester) {
     code: room.code,
     phase: room.phase,
     mode: room.mode,
-    difficulty: room.difficulty,
     standings,
     playerCount: room.players.length,
     kingId: room.kingId,
@@ -477,8 +474,8 @@ export function publicState(room, role, requester) {
       awarded: room.round.awarded,
       startedAt: room.round.startedAt,
     };
-    if (room.round.category === "letra") r.lyric = lyricOf(song, room.difficulty);
-    if (room.round.category === "foto") r.photo = photoOf(song, room.difficulty);
+    if (room.round.category === "letra") r.lyric = lyricOf(song);
+    if (room.round.category === "foto") r.photo = photoOf(song);
     // El audio solo lo reproduce la pantalla principal (anfitrión).
     if (role === "host") r.previewUrl = song.previewUrl;
     // Respuestas: SOLO al juez (modo con juez).
@@ -624,11 +621,48 @@ export const actions = {
     return { mode: room.mode };
   },
 
-  setDifficulty(room, body) {
+  // «Volver a intentarlo» de la pantalla final (solo el anfitrión, solo con la
+  // partida terminada). Se conserva la sala entera — jugadores con sus tokens,
+  // modo y juez — y se limpia únicamente lo de la partida que acabó:
+  // - Individual: la partida nueva arranca de inmediato (misma duración),
+  //   sin pasar por el lobby.
+  // - Duelos (con/sin juez): la sala vuelve al lobby con puntos en cero,
+  //   lista para otro sorteo con «¡A jugar!».
+  playAgain(room, body) {
     if (!isHost(room, body.hostToken)) throw err("No autorizado");
-    if (!Object.prototype.hasOwnProperty.call(DIFF_TIERS, body.difficulty)) throw err("Dificultad inválida");
-    room.difficulty = body.difficulty;
-    return { difficulty: room.difficulty };
+    if (room.phase !== "finished") throw err("La partida todavía no termina");
+    for (const p of room.players) p.points = 0;
+    room.kingId = null;
+    room.challengerId = null;
+    room.queue = [];
+    room.duel = null;
+    room.solo = null;
+    room.soloStats = {};
+    room.startedAt = null;
+    room.finishedAt = null;
+    room.elapsedMs = null;
+    room.newRecords = null;
+    room.outbox = [];
+    room.usedSongIds = [];
+    room.nextLang = null;
+    room.round = null;
+    room.winnerId = null;
+    room.announcement = "";
+    if (room.mode === "solo") {
+      if (room.players.length < 1) throw err("Se necesita al menos 1 jugador");
+      // durationMs solo lo inyectan las pruebas, igual que en start; si no
+      // viene, se conserva la duración de la partida que terminó (60 s real).
+      const d = Number(body.durationMs);
+      room.soloDurationMs = Number.isFinite(d) && d >= 1000 && d <= SOLO_GAME_MS ? Math.floor(d) : room.soloDurationMs || SOLO_GAME_MS;
+      room.startedAt = Date.now();
+      room.solo = { songIndex: 0 };
+      for (const p of room.players) soloStatsFor(room, p);
+      room.phase = "playing";
+      startRound(room);
+      return { restarted: true, phase: room.phase };
+    }
+    room.phase = "lobby";
+    return { restarted: true, phase: room.phase };
   },
 
   start(room, body) {
