@@ -50,6 +50,14 @@ h1 { font-size: 3rem; font-weight: 800; text-align: center; letter-spacing: .01e
 h1 .gold { background: var(--gold-grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
 h2 { font-size: 1.55rem; font-weight: 750; margin: 16px 0 8px; }
 .sub { text-align: center; color: var(--muted); font-size: 1.12rem; letter-spacing: .02em; margin-bottom: 22px; }
+/* Paso 1 del inicio: solo la pregunta, el campo y Continuar (minimalismo). */
+.ask { text-align: center; font-size: 1.5rem; font-weight: 700; margin: 26px 0 14px; }
+/* Paso 2: línea discreta de quién juega, con «cambiar» al paso 1. */
+.who { text-align: center; color: var(--muted); font-size: 1.05rem; margin: 0 0 16px; }
+.who .linkish { font-size: 1.05rem; padding: 2px; }
+/* Sello de versión del cliente, discreto al pie de la pantalla de modos:
+   el teléfono nos dice qué código trae puesto sin abrir herramientas. */
+.version { text-align: center; color: var(--muted); font-size: .8rem; opacity: .65; margin: 16px 0 2px; }
 .card {
   background: var(--glass);
   -webkit-backdrop-filter: blur(16px) saturate(150%);
@@ -69,6 +77,9 @@ input {
 }
 input.name { text-transform: none; }
 input:focus { border-color: var(--gold); box-shadow: 0 0 0 4px rgba(245, 197, 66, .22); }
+/* Campo resaltado cuando una validación lo marca (p. ej. nombre vacío):
+   el error se VE en el campo, además del banner en pantalla. */
+input.field-error { border-color: rgba(255, 96, 96, .85); box-shadow: 0 0 0 4px rgba(255, 96, 96, .25); }
 button {
   font-size: 1.25rem; font-weight: 750; border: none; border-radius: 18px;
   padding: 16px 20px; cursor: pointer; width: 100%; margin-top: 12px;
@@ -112,6 +123,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(245, 197, 66
   border-radius: 16px; padding: 13px; font-size: 1.3rem; font-weight: 650; text-align: center; margin: 12px 0;
   box-shadow: 0 10px 26px rgba(120, 10, 10, .35), inset 0 1px 0 rgba(255, 255, 255, .14);
 }
+/* El banner de error de la entrada lleva su botón «Reintentar» dentro. */
+#entry-error .announce button { width: auto; margin: 10px auto 0; display: block; padding: 10px 22px; font-size: 1.05rem; }
 
 /* Marcador tipo leaderboard: filas de cristal y el líder destacado en dorado. */
 table { width: 100%; border-collapse: collapse; font-size: 1.12rem; }

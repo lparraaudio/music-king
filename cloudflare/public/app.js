@@ -3,7 +3,37 @@
 
 const app = document.getElementById("app");
 const audio = document.getElementById("audio");
-let session = JSON.parse(localStorage.getItem("mk-session") || "null"); // {role, code, token, playerToken, name}
+
+// Versión del cliente: se muestra discreta al pie de la pantalla de modos y
+// DEBE coincidir con el ?v= de index.html (se suben juntos en cada despliegue).
+const CLIENT_VERSION = "v20261217-3";
+
+// ---------- storage blindado ----------
+// TODO acceso a localStorage va envuelto en try/catch: un webview que lanza
+// al leer/escribir (modo privado, permisos, cuota) o un valor corrupto NO
+// pueden matar el script entero ni la cadena de entrada. Antes, la línea de
+// restauración de sesión no tenía red: un «mk-session» corrupto dejaba la
+// página muerta en silencio — un «no pasa nada» más.
+function storageGet(key) { try { return localStorage.getItem(key); } catch { return null; } }
+function storageSet(key, value) { try { localStorage.setItem(key, value); } catch { /* sin storage: se sigue en memoria */ } }
+// La sesión guardada solo se acepta con la forma esperada
+// ({role: host|player|judge, code, token} + playerToken/name opcionales).
+// Cualquier otra cosa se descarta y se aterriza en el inicio limpio.
+function loadSession() {
+  const raw = storageGet("mk-session");
+  if (!raw) return null;
+  let s = null;
+  try { s = JSON.parse(raw); } catch { s = null; }
+  const ok = s && typeof s === "object" &&
+    (s.role === "host" || s.role === "player" || s.role === "judge") &&
+    typeof s.code === "string" && s.code !== "" &&
+    typeof s.token === "string" && s.token !== "";
+  if (!ok) { storageSet("mk-session", "null"); return null; }
+  if (s.playerToken != null && typeof s.playerToken !== "string") delete s.playerToken;
+  if (s.name != null && typeof s.name !== "string") delete s.name;
+  return s;
+}
+let session = loadSession(); // {role, code, token, playerToken, name}
 let state = null;
 let pollTimer = null;
 let confirmParts = { title: false, artist: false, decade: false };
@@ -106,13 +136,16 @@ function soloGameUp(st) {
   return Boolean(st && st.solo && st.solo.endsAt && Date.now() >= st.solo.endsAt);
 }
 
-function saveSession() { localStorage.setItem("mk-session", JSON.stringify(session)); }
+function saveSession() { storageSet("mk-session", JSON.stringify(session)); }
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 
 // Nombre recordado: se pide una sola vez y pre-llena todos los campos de
 // nombre (unirse, anfitrión que juega, camino rápido). Editable siempre.
-function savedName() { try { return localStorage.getItem("mk-name") || ""; } catch { return ""; } }
-function rememberName(n) { try { if (n) localStorage.setItem("mk-name", n); } catch { /* sin storage */ } }
+// Si el storage está bloqueado, el nombre vive en memoria (memName) para que
+// el flujo por pasos no se quede atrapado volviendo al paso 1.
+let memName = "";
+function savedName() { return storageGet("mk-name") || memName; }
+function rememberName(n) { if (!n) return; memName = n; storageSet("mk-name", n); }
 
 // Unirse por link: ?sala=XXXX en la URL abre directo la sección de grupo con
 // el código ya puesto.
@@ -137,29 +170,51 @@ async function api(path, body) {
   return j;
 }
 
+let lastPlayerView = null; // {code, view}: última vista de jugador buena del anfitrión
+let pollErrorShown = false; // el aviso de conexión del polling ya está pintado
 async function fetchState() {
   if (!session) return;
-  const role = session.role;
-  const token = role === "player" ? session.token : session.token;
-  const r = await fetch(`/api/state?code=${encodeURIComponent(session.code)}&role=${role}&token=${encodeURIComponent(token)}`);
-  if (!r.ok) { // sesión inválida o sala expirada en el servidor: se aterriza
-    // en el inicio con aviso, UNA sola vez y sin bucle (sin sesión ya no hay
-    // polling que repinte nada).
-    clearInterval(pollTimer); session = null; state = null; saveSession(); renderHome("Tu sesión expiró. Vuelve a entrar.");
-    return;
+  try {
+    const role = session.role;
+    const token = session.token;
+    const r = await fetch(`/api/state?code=${encodeURIComponent(session.code)}&role=${role}&token=${encodeURIComponent(token)}`);
+    if (!r.ok) { // sesión inválida o sala expirada en el servidor: se aterriza
+      // en el inicio con aviso, UNA sola vez y sin bucle (sin sesión ya no hay
+      // polling que repinte nada).
+      clearInterval(pollTimer); session = null; state = null; saveSession(); renderHome("Tu sesión expiró. Vuelve a entrar.");
+      return;
+    }
+    state = await r.json();
+    // Si el anfitrión también es jugador, pedimos su vista de jugador para el
+    // disco. Es un EXTRA: si esta vista falla (red, 500, JSON roto) NO tumba
+    // el estado principal — se conserva la última vista buena de ESTA sala y
+    // la pantalla principal se pinta igual.
+    if (session.role === "host" && session.playerToken) {
+      try {
+        const rp = await fetch(`/api/state?code=${encodeURIComponent(session.code)}&role=player&token=${encodeURIComponent(session.playerToken)}`);
+        if (rp.ok) state.playerView = await rp.json();
+      } catch { /* la vista de jugador es opcional: jamás bloquea el estado */ }
+      if (state.playerView) lastPlayerView = { code: session.code, view: state.playerView };
+      else if (lastPlayerView && lastPlayerView.code === session.code) state.playerView = lastPlayerView.view;
+    }
+    if (pollErrorShown) { clearEntryError(); pollErrorShown = false; }
+  } catch (e) {
+    // Red caída o respuesta rota a mitad del polling: no se muere en silencio
+    // ni se tumba la pantalla — se avisa en el banner (si la pantalla en
+    // curso lo tiene) y el siguiente tick reintenta solo.
+    if (!pollErrorShown) { entryError("Se cortó la conexión. Reintentando…"); pollErrorShown = true; }
   }
-  state = await r.json();
-  // Si el anfitrión también es jugador, pedimos su vista de jugador para el disco.
-  if (session.role === "host" && session.playerToken) {
-    const rp = await fetch(`/api/state?code=${encodeURIComponent(session.code)}&role=player&token=${encodeURIComponent(session.playerToken)}`);
-    if (rp.ok) state.playerView = await rp.json();
-  }
-  handleAudio();
-  checkSoloClocks();
+  // El audio y los relojes del modo solo corren antes de pintar, pero un
+  // fallo suyo JAMÁS debe impedir que la pantalla se pinte: en iOS Safari el
+  // audio es el sospechoso clásico — si handleAudio lanzaba, fetchState
+  // moría aquí, el render nunca corría y el botón «no hacía nada» para
+  // siempre aunque la sala sí se hubiera creado.
+  try { handleAudio(); } catch { /* el audio nunca bloquea la pantalla */ }
+  try { checkSoloClocks(); } catch { /* los relojes tampoco */ }
   // render() decide: si la firma cambió se construye la pantalla nueva
   // (SIEMPRE, haya foco en un input o no — el candado de iOS); si es la
   // misma pantalla, solo se actualizan en sitio los relojes y puntos.
-  render();
+  try { render(); } catch { entryError("Algo falló al pintar la pantalla."); }
 }
 
 function startPolling() {
@@ -327,20 +382,64 @@ function restoreInputs(snap) {
   }
 }
 
+// ---------- inicio por pasos (Luis, 2026-12-16) ----------
+// El nombre va POR PASOS y cada pantalla lleva lo mínimo («así se confunde
+// menos»): Paso 1 — solo «¿Cómo te llamas?», el campo y «Continuar», nada
+// más. Paso 2 — la línea discreta «Juegas como <nombre> · cambiar», los 3
+// botones de modo y los récords abajo. Si ya hay nombre guardado se entra
+// directo al paso 2; «cambiar» regresa al paso 1 con el campo editable.
+// nameStep fuerza el paso 1 aunque haya nombre guardado (al tocar cambiar).
+let nameStep = false;
 function renderHome(msg) {
   quickPrevia = false;
   const snap = captureInputs();
-  app.innerHTML = `
+  if (!savedName() || nameStep) {
+    // ----- Paso 1: el nombre, y nada más que el nombre -----
+    app.innerHTML = `
     <h1>Music <span class="gold">King</span> 👑</h1>
-    <p class="sub">El que sepa la canción, que toque su disco.</p>
+    ${entrySlotHtml()}
+    <p class="ask">¿Cómo te llamas?</p>
+    <input id="home-name" class="name" maxlength="24" autocomplete="off">
+    <button class="green big-btn" id="btn-name-continue">Continuar</button>`;
+    const input = document.getElementById("home-name");
+    if (input) {
+      input.value = savedName();
+      input.oninput = () => { input.className = "name"; clearEntryError(); };
+      try { input.focus(); } catch { /* sin foco */ }
+    }
+    document.getElementById("btn-name-continue").onclick = () => {
+      const inp = document.getElementById("home-name");
+      const name = (inp ? inp.value : "").trim();
+      if (!name) {
+        // Nombre vacío: banner en pantalla + campo resaltado y enfocado.
+        // JAMÁS alert() (en el navegador de Luis ni se veía: el toque
+        // parecía muerto) y jamás un toque sin respuesta.
+        entryError("Escribe tu nombre para continuar.");
+        if (inp) {
+          if (!/field-error/.test(inp.className || "")) inp.className = ((inp.className || "") + " field-error").trim();
+          try { inp.focus(); } catch { /* sin foco */ }
+        }
+        return;
+      }
+      rememberName(name);
+      nameStep = false;
+      blurActiveInput();
+      renderHome();
+    };
+    wireEntryRetry();
+  } else {
+    // ----- Paso 2: los modos -----
+    app.innerHTML = `
+    <h1>Music <span class="gold">King</span> 👑</h1>
     ${msg ? `<div class="announce">${esc(msg)}</div>` : ""}
+    ${entrySlotHtml()}
+    <p class="who">Juegas como <b>${esc(savedName())}</b> · <button class="linkish" id="btn-change-name">cambiar</button></p>
     <button class="big-btn" id="btn-quick-solo">🎮 Jugar solo</button>
     <button class="big-btn secondary" id="btn-group">👥 Jugar en grupo</button>
     <button class="big-btn secondary" id="btn-judge-toggle">⚖️ Soy el juez</button>
     <div id="home-group" class="${homeSection === "group" ? "" : "hidden"}">
       <div class="card">
         <h2>Crear una sala</h2>
-        <p>Eres el anfitrión: tu pantalla es la principal y ahí suena la música.</p>
         <button id="btn-create">Crear sala</button>
       </div>
       <div class="card">
@@ -365,101 +464,148 @@ function renderHome(msg) {
     <div class="card" id="records-card">
       <h2>🏆 Récords — Individual</h2>
       <p>Cargando…</p>
-    </div>`;
-  // Pre-llenado: el código que traiga el link (?sala=XXXX) y el nombre
-  // recordado. restoreInputs (al final) deja ganar a lo que el usuario ya
-  // hubiera escrito en un render anterior.
-  const jc0 = document.getElementById("join-code");
-  if (jc0 && SALA_PARAM) jc0.value = SALA_PARAM;
-  const jn0 = document.getElementById("join-name");
-  if (jn0) jn0.value = savedName();
-  document.getElementById("btn-quick-solo").onclick = () => {
-    const n = savedName();
-    if (n) startQuickSolo(n);
-    else showQuickNameForm();
-  };
-  document.getElementById("btn-group").onclick = () => { homeSection = homeSection === "group" ? null : "group"; renderHome(); };
-  document.getElementById("btn-judge-toggle").onclick = () => { homeSection = homeSection === "judge" ? null : "judge"; renderHome(); };
-  document.getElementById("btn-create").onclick = async () => {
-    try {
-      const out = await api("/api/create", {});
-      session = { role: "host", code: out.code, token: out.hostToken };
-      saveSession(); startPolling();
-    } catch (e) { alert(e.message); }
-  };
-  document.getElementById("btn-join").onclick = async () => {
-    const code = document.getElementById("join-code").value.trim();
-    const name = document.getElementById("join-name").value.trim();
-    if (!code || !name) return alert("Escribe el código de la sala y tu nombre");
-    try {
-      const out = await api("/api/join", { code, name });
-      rememberName(name);
-      blurActiveInput();
-      session = { role: "player", code: out.code, token: out.token, name };
-      saveSession(); startPolling();
-    } catch (e) { alert(e.message); }
-  };
-  document.getElementById("btn-judge").onclick = async () => {
-    const code = document.getElementById("judge-room").value.trim();
-    const jc = document.getElementById("judge-code").value.trim();
-    if (!code || !jc) return alert("Escribe el código de la sala y el código de juez");
-    try {
-      const out = await api("/api/judgeJoin", { code, judgeCode: jc });
-      session = { role: "judge", code: out.code, token: out.judgeToken };
-      saveSession(); startPolling();
-    } catch (e) { alert(e.message); }
-  };
-  loadRecords();
+    </div>
+    <p class="version">${CLIENT_VERSION}</p>`;
+    // Pre-llenado: el código que traiga el link (?sala=XXXX) y el nombre
+    // recordado. restoreInputs (al final) deja ganar a lo que el usuario ya
+    // hubiera escrito en un render anterior.
+    const jc0 = document.getElementById("join-code");
+    if (jc0 && SALA_PARAM) jc0.value = SALA_PARAM;
+    const jn0 = document.getElementById("join-name");
+    if (jn0) jn0.value = savedName();
+    document.getElementById("btn-change-name").onclick = () => { nameStep = true; renderHome(); };
+    document.getElementById("btn-quick-solo").onclick = () => {
+      const n = savedName();
+      if (n) startQuickSolo(n);
+      else { nameStep = true; renderHome(); } // red de seguridad: sin nombre, al paso 1
+    };
+    document.getElementById("btn-group").onclick = () => { homeSection = homeSection === "group" ? null : "group"; renderHome(); };
+    document.getElementById("btn-judge-toggle").onclick = () => { homeSection = homeSection === "judge" ? null : "judge"; renderHome(); };
+    document.getElementById("btn-create").onclick = async () => {
+      try {
+        const out = await api("/api/create", {});
+        session = { role: "host", code: out.code, token: out.hostToken };
+        saveSession(); startPolling();
+      } catch (e) { alert(e.message); }
+    };
+    document.getElementById("btn-join").onclick = async () => {
+      const code = document.getElementById("join-code").value.trim();
+      const name = document.getElementById("join-name").value.trim();
+      if (!code || !name) return alert("Escribe el código de la sala y tu nombre");
+      try {
+        const out = await api("/api/join", { code, name });
+        rememberName(name);
+        blurActiveInput();
+        session = { role: "player", code: out.code, token: out.token, name };
+        saveSession(); startPolling();
+      } catch (e) { alert(e.message); }
+    };
+    document.getElementById("btn-judge").onclick = async () => {
+      const code = document.getElementById("judge-room").value.trim();
+      const jc = document.getElementById("judge-code").value.trim();
+      if (!code || !jc) return alert("Escribe el código de la sala y el código de juez");
+      try {
+        const out = await api("/api/judgeJoin", { code, judgeCode: jc });
+        session = { role: "judge", code: out.code, token: out.judgeToken };
+        saveSession(); startPolling();
+      } catch (e) { alert(e.message); }
+    };
+    wireEntryRetry();
+    loadRecords();
+  }
   restoreInputs(snap);
   lastFullSig = fullSig(); // el inicio ya quedó construido con esta firma
   lastScreenSig = screenSig();
 }
 
-// ---------- camino rápido Individual (dos toques) ----------
+// ---------- entrada sin fallos silenciosos ----------
+// Regla (2026-12-16): NINGÚN paso del flujo de entrada puede fallar en
+// silencio. El botón cuenta su progreso en su propio texto, cualquier error
+// o validación se pinta como banner rojo EN PANTALLA (nada de alert() en
+// este flujo — en el navegador de Luis el alert ni se veía y el toque
+// parecía muerto — y nada de catch vacío), y si la cadena tarda más de 6 s
+// el banner ofrece «Reintentar»: limpia la sesión local y recarga la página
+// con un parámetro anti-caché nuevo.
+const ENTRY_SLOW_MS = 6000;
+let entryWatchdog = null;
+
+function entrySlotHtml() {
+  return `<div id="entry-error" class="hidden"><div class="announce"><span id="entry-error-msg"></span><button id="btn-entry-retry" class="hidden">Reintentar</button></div></div>`;
+}
+function entryError(msg, slow) {
+  const slot = document.getElementById("entry-error");
+  if (!slot) return; // la pantalla en curso no tiene banner: nada que pintar
+  slot.className = "";
+  const m = document.getElementById("entry-error-msg");
+  if (m) m.textContent = msg;
+  const b = document.getElementById("btn-entry-retry");
+  if (b) b.className = slow ? "" : "hidden";
+}
+function clearEntryError() {
+  const slot = document.getElementById("entry-error");
+  if (slot) slot.className = "hidden";
+}
+function wireEntryRetry() {
+  const b = document.getElementById("btn-entry-retry");
+  if (b) b.onclick = () => {
+    disarmEntryWatchdog();
+    clearInterval(pollTimer);
+    session = null; saveSession();
+    try { window.location.href = window.location.pathname + "?v=" + Date.now(); } catch { /* sin location */ }
+  };
+}
+function entryProgress(btn, label) { if (btn) { btn.disabled = true; btn.textContent = label; } }
+function entryDone(btn, label) { if (btn) { btn.disabled = false; btn.textContent = label; } }
+function armEntryWatchdog(btn, label) {
+  disarmEntryWatchdog();
+  entryWatchdog = setTimeout(() => {
+    entryError("Esto está tardando demasiado. Revisa tu conexión y reintenta.", true);
+    entryDone(btn, label);
+  }, ENTRY_SLOW_MS);
+}
+function disarmEntryWatchdog() { if (entryWatchdog) { clearTimeout(entryWatchdog); entryWatchdog = null; } }
+// Mensaje de error legible venga lo que venga en el catch.
+function errMsg(e) { return e && e.message ? e.message : "error inesperado"; }
+
+// ---------- camino rápido Individual ----------
 // Crea la sala en cadena: crear → anotar al anfitrión como jugador → modo
-// solo. Con nombre guardado se aterriza en la pantalla previa de un botón.
-async function createSoloRoom(name) {
+// solo. Con el nombre ya conocido (paso 1) se aterriza en la pantalla previa
+// de un botón. onStep avisa en qué paso va, para el progreso del botón.
+async function createSoloRoom(name, onStep) {
+  if (onStep) onStep("create");
   const out = await api("/api/create", {});
   session = { role: "host", code: out.code, token: out.hostToken, name };
+  if (onStep) onStep("join");
   const joined = await api("/api/hostJoin", { code: out.code, hostToken: out.hostToken, name });
   session.playerToken = joined.token;
   saveSession();
+  if (onStep) onStep("mode");
   await api("/api/setMode", { code: out.code, hostToken: out.hostToken, mode: "solo" });
 }
 async function startQuickSolo(name) {
+  const btn = document.getElementById("btn-quick-solo");
+  clearEntryError();
+  entryProgress(btn, "Creando tu sala…");
+  armEntryWatchdog(btn, "🎮 Jugar solo");
   try {
-    await createSoloRoom(name);
+    await createSoloRoom(name, (step) => {
+      if (step === "join") entryProgress(btn, "Anotándote…");
+      if (step === "mode") entryProgress(btn, "Preparando…");
+    });
+    disarmEntryWatchdog();
+    clearEntryError();
     quickPrevia = true;
     state = null;
     startPolling();
-  } catch (e) { alert(e.message); if (session) startPolling(); }
-}
-// Sin nombre guardado, la previa lo pide ahí mismo: un campo y el botón, y
-// ese mismo botón ya arranca la partida (sin pasar por el lobby).
-function showQuickNameForm() {
-  app.innerHTML = `
-    <h1>Music <span class="gold">King</span> 👑</h1>
-    <p class="sub">🎮 Individual — 1 minuto, tú contra el reloj.</p>
-    <div class="card">
-      <label>Tu nombre</label>
-      <input id="quick-name" class="name" maxlength="24" autocomplete="off">
-      <button class="green big-btn" id="btn-quick-go">▶️ ¡A jugar!</button>
-    </div>
-    <p class="center"><button class="linkish" id="btn-quick-back">← Volver</button></p>`;
-  const input = document.getElementById("quick-name");
-  if (input) { input.value = savedName(); try { input.focus(); } catch { /* sin foco */ } }
-  document.getElementById("btn-quick-back").onclick = () => renderHome();
-  document.getElementById("btn-quick-go").onclick = async () => {
-    const name = (input ? input.value : "").trim();
-    if (!name) return alert("Escribe tu nombre");
-    rememberName(name);
-    blurActiveInput();
-    try {
-      await createSoloRoom(name);
-      await api("/api/start", { code: session.code, hostToken: session.token });
-      startPolling();
-    } catch (e) { alert(e.message); if (session) startPolling(); }
-  };
+  } catch (e) {
+    disarmEntryWatchdog();
+    // Cadena rota a mitad: se descarta la media sesión (la sala huérfana
+    // expira sola en el servidor) y el error queda pintado, con el botón
+    // listo para otro toque. Nada de entrar a medias ni de callar.
+    session = null; saveSession();
+    entryError("No se pudo entrar: " + errMsg(e));
+    entryDone(btn, "🎮 Jugar solo");
+  }
 }
 // Pantalla previa con nombre guardado: quién juega y UN botón gigante.
 // render() la pinta mientras la sala siga en lobby (ver render).
@@ -468,16 +614,31 @@ function renderPrevia() {
   app.innerHTML = `
     <h1>Music <span class="gold">King</span> 👑</h1>
     <p class="sub">🎮 Individual — 1 minuto, tú contra el reloj.</p>
+    ${entrySlotHtml()}
     <div class="card center">
       <p class="instr">Juegas como <b>${esc(name)}</b></p>
       <button class="green big-btn" id="btn-quick-start">▶️ ¡A jugar!</button>
     </div>
     <p class="center"><button class="linkish" id="btn-quick-leave">Salir</button></p>`;
   document.getElementById("btn-quick-start").onclick = async () => {
-    try { await api("/api/start", { code: session.code, hostToken: session.token }); quickPrevia = false; fetchState(); }
-    catch (e) { alert(e.message); }
+    const btn = document.getElementById("btn-quick-start");
+    clearEntryError();
+    entryProgress(btn, "Preparando…");
+    armEntryWatchdog(btn, "▶️ ¡A jugar!");
+    try {
+      await api("/api/start", { code: session.code, hostToken: session.token });
+      disarmEntryWatchdog();
+      clearEntryError();
+      quickPrevia = false;
+      fetchState();
+    } catch (e) {
+      disarmEntryWatchdog();
+      entryError("No se pudo empezar: " + errMsg(e));
+      entryDone(btn, "▶️ ¡A jugar!");
+    }
   };
   document.getElementById("btn-quick-leave").onclick = () => { quickPrevia = false; session = null; saveSession(); clearInterval(pollTimer); audio.pause(); renderHome(); };
+  wireEntryRetry();
 }
 
 // Salón de récords del modo solo (global, vive en el servidor).
