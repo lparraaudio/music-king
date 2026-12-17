@@ -9,7 +9,7 @@ const audio = document.getElementById("audio");
 // SERVER_VERSION del servidor (src/game.js): se suben juntos en cada
 // despliegue. Si el servidor anuncia otra versión, este cliente está viejo
 // (caché del teléfono) y la app se recarga sola una vez (checkServerVersion).
-const CLIENT_VERSION = "v20261217-5";
+const CLIENT_VERSION = "v20261217-6";
 
 // ---------- storage blindado ----------
 // TODO acceso a localStorage va envuelto en try/catch: un webview que lanza
@@ -133,7 +133,23 @@ function uiSig() {
     homeSection || "",
   ].join("|");
 }
-function fullSig() { return screenSig() + "¦" + uiSig(); }
+// Firma de la VISTA DE JUGADOR del anfitrión (state.playerView, que llega
+// por un fetch EXTRA tras el estado principal). Hasta la v5 la firma NO la
+// incluía: si ese fetch fallaba justo en el tick que construía la pantalla
+// (recarga a media ronda, pestañeo de red), la vista combinada se pintaba
+// SIN disco, SIN quiz y SIN HUD — y cuando el fetch se curaba al segundo
+// siguiente, render() concluía «misma pantalla» y jamás reponía la sección
+// del jugador: «desaparece el botón y deja de haber juego» (Luis,
+// 2026-12-17, salas HQSM y TCBQ; reproducido en el harness). Solo identidad
+// estructural (presencia, «me», ronda y opciones): los puntos NO van aquí
+// porque tickUpdate ya los actualiza en sitio (escenario 38).
+function pvSig() {
+  const pv = state && state.playerView;
+  if (!pv) return "nopv";
+  const r = pv.round || {};
+  return ["pv", pv.me ? pv.me.id : "-", r.startedAt || "", r.stage || "", r.answererId || "", r.options ? "opts" : ""].join(":");
+}
+function fullSig() { return screenSig() + "¦" + pvSig() + "¦" + uiSig(); }
 
 function fmtTime(ms) {
   if (ms == null || isNaN(ms)) return "";
@@ -282,10 +298,13 @@ async function fetchState() {
     // el estado principal — se conserva la última vista buena de ESTA sala y
     // la pantalla principal se pinta igual.
     if (session.role === "host" && session.playerToken) {
-      try {
+      const fetchPv = async () => {
         const rp = await fetchT(`/api/state?code=${encodeURIComponent(session.code)}&role=player&token=${encodeURIComponent(session.playerToken)}`);
-        if (rp.ok) state.playerView = await rp.json();
-      } catch { /* la vista de jugador es opcional: jamás bloquea el estado */ }
+        if (!rp.ok) throw new Error("vista de jugador no disponible");
+        return rp.json();
+      };
+      try { state.playerView = await fetchPv(); }
+      catch { try { state.playerView = await fetchPv(); } catch { /* segundo intento también caído: manda el respaldo */ } }
       if (state.playerView) lastPlayerView = { code: session.code, view: state.playerView };
       else if (lastPlayerView && lastPlayerView.code === session.code) state.playerView = lastPlayerView.view;
     }
@@ -336,7 +355,7 @@ function checkSoloClocks() {
     if (soloEndKey === key) return;
     soloEndKey = key;
     audio.pause();
-    api("/api/closeSong", { code: session.code, token: session.token }).then(() => fetchState()).catch(() => {});
+    api("/api/closeSong", { code: session.code, token: session.token }).then(() => fetchState()).catch(() => { if (soloEndKey === key) soloEndKey = ""; });
     return;
   }
   checkSoloTimeout();
@@ -354,7 +373,10 @@ function checkSoloTimeout() {
   if (soloCloseKey === key) return;
   soloCloseKey = key;
   audio.pause();
-  api("/api/closeSong", { code: session.code, token: session.token }).then(() => fetchState()).catch(() => {});
+  // Si el cierre se pierde (red, aborto), la guarda se SUELTA: al siguiente
+  // tick se reintenta. Antes la guarda quedaba consumida y, si el servidor
+  // nunca recibió el cierre, la ronda quedaba abierta para siempre.
+  api("/api/closeSong", { code: session.code, token: session.token }).then(() => fetchState()).catch(() => { if (soloCloseKey === key) soloCloseKey = ""; });
 }
 
 // Reloj del Quiz Maratón: cada pregunta vive 10 s; si nadie respondió, el
@@ -372,7 +394,7 @@ function checkMarathonClock() {
   if (mTimeoutKey === key) return;
   mTimeoutKey = key;
   audio.pause();
-  api("/api/answer", { code: session.code, token, timeout: true, startedAt: r.startedAt }).then(() => fetchState()).catch(() => {});
+  api("/api/answer", { code: session.code, token, timeout: true, startedAt: r.startedAt }).then(() => fetchState()).catch(() => { if (mTimeoutKey === key) mTimeoutKey = ""; });
 }
 
 // ---------- audio (solo suena en la pantalla principal) ----------
@@ -512,11 +534,18 @@ function ensureRoundAudio() {
 // 2) Al bajar el dedo se reintenta el audio de la ronda (ensureRoundAudio):
 //    el gesto vigente es justo lo que iOS pide para dejar sonar.
 let pointerDownNow = false;
+let pointerDownSince = 0; // cuándo bajó el dedo: el aplazamiento tiene TOPE (ver render)
 let renderDeferred = false;
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-  document.addEventListener("pointerdown", () => { pointerDownNow = true; ensureRoundAudio(); }, true);
+  document.addEventListener("pointerdown", () => { pointerDownNow = true; pointerDownSince = Date.now(); ensureRoundAudio(); }, true);
   document.addEventListener("pointerup", () => { pointerDownNow = false; }, true);
   document.addEventListener("pointercancel", () => { pointerDownNow = false; }, true);
+}
+// Si el pointerup se pierde (soltar fuera de la ventana, un diálogo del
+// sistema, cambiar de pestaña), la bandera no puede quedar pegada: al
+// perder el foco la ventana se suelta el «dedo» fantasma.
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("blur", () => { pointerDownNow = false; });
 }
 function playHelp() {
   if (state && state.round && state.round.previewUrl) {
@@ -767,6 +796,7 @@ async function createSoloRoom(name, onStep) {
   if (onStep) onStep("join");
   const joined = await api("/api/hostJoin", { code: out.code, hostToken: out.hostToken, name }, 30000);
   session.playerToken = joined.token;
+  session.playerId = joined.playerId; // la síntesis de la vista efectiva (arreglo A) encuentra el «me» por id
   saveSession();
   if (onStep) onStep("mode");
   await api("/api/setMode", { code: out.code, hostToken: out.hostToken, mode: "solo" }, 30000);
@@ -1120,6 +1150,19 @@ function newRecordsHtml(st) {
   }
   return items ? `<div class="card center"><h2>🏆 ¡Implantaste un récord!</h2>${items}</div>` : "";
 }
+// Corona chistosa de la pantalla final (feature aprobada por Luis,
+// 2026-12-17): según los ACIERTOS propios de la partida — en el timed,
+// los de la partida de 2 minutos; en el maratón, los del maratón. La
+// escalera es exacta, con sus frases; los bordes los prueba la suite.
+function soloCrown(correct) {
+  const n = typeof correct === "number" ? correct : 0;
+  if (n <= 0) return { emoji: "🎤", title: "Apenas Daddy Yankee", line: "Sabes que la música existe… y ya." };
+  if (n <= 3) return { emoji: "🚕", title: "Oyente de radio de taxi", line: "Reconoces solo las que suenan en todos lados." };
+  if (n <= 6) return { emoji: "🎧", title: "DJ de fiesta familiar", line: "Armas la pachanga, pero con lo seguro." };
+  if (n <= 9) return { emoji: "🎸", title: "Rockstar de karaoke", line: "La gente sí te pasa el micrófono." };
+  if (n <= 12) return { emoji: "🎼", title: "Musicólogo de barrio", line: "Te sabes hasta los lados B." };
+  return { emoji: "👑", title: "Beethoven conocedor", line: "Conoces música que ni necesitas oír." };
+}
 function finishedSoloHtml(st) {
   const res = st.soloResult || [];
   const mine = st.me ? res.find((x) => x.id === st.me.id) : null;
@@ -1131,10 +1174,21 @@ function finishedSoloHtml(st) {
     lines = res.map((m) => `<p class="instr">${esc(m.name)}: ✅ <b>${m.correct}</b> de <b>${m.attempted}</b> · ⭐ <b>${m.points}</b></p>`).join("");
   }
   const title = st.variant === "marathon" ? "🏃 ¡Fin del maratón!" : "⏰ ¡Tiempo!";
+  // La corona va junto al resultado, en grande: en la vista de jugador el
+  // resultado propio sale de st.me; en la combinada (anfitrión), del «me»
+  // de la vista efectiva; con un solo jugador no hay ambigüedad posible.
+  let crownFor = mine;
+  if (!crownFor && res.length === 1) crownFor = res[0];
+  if (!crownFor && session && session.role === "host") {
+    const epv = hostPv(st);
+    if (epv && epv.me) crownFor = res.find((x) => x.id === epv.me.id) || null;
+  }
+  const crown = crownFor ? soloCrown(crownFor.correct) : null;
+  const crownHtml = crown ? `<div class="card center crown"><div class="crown-emoji">${crown.emoji}</div><div class="crown-title">${esc(crown.title)}</div><p class="instr">${esc(crown.line)}</p></div>` : "";
   // La final también trae el salón (renderNow lo refresca con loadRecords
   // al pintarla) y el sello de versión: si el teléfono trae un cliente
   // viejo, el sello lo delata en la pantalla donde Luis mira sus récords.
-  return `<div class="card center"><h2>${title}</h2>${lines}</div>` + newRecordsHtml(st) +
+  return `<div class="card center"><h2>${title}</h2>${lines}</div>` + crownHtml + newRecordsHtml(st) +
     `<div class="card" id="records-card"><h2>🏆 Récords — Individual</h2><p>Cargando…</p></div>` +
     `<p class="version">${CLIENT_VERSION}</p>`;
 }
@@ -1255,12 +1309,54 @@ function renderJudge() {
   }
 }
 
+// ---------- vista de jugador EFECTIVA del anfitrión (arreglo A, v20261217-6) ----------
+// En la vista combinada (anfitrión que también juega en la misma pantalla),
+// el disco, el quiz y el HUD se pintan desde state.playerView, que llega
+// por un fetch EXTRA después del estado principal. Si ese fetch falla en
+// el tick que construye la pantalla —o la vista llega VIEJA, de la ronda
+// anterior— la sección del jugador desaparecía (o quedaba el quiz de la
+// ronda pasada) y el jugador perdía su único control: «desaparece el
+// botón y deja de haber juego» (Luis, 2026-12-17). Regla nueva: la vista
+// efectiva es la real SI es de ESTA ronda; si no, se SINTETIZA desde el
+// propio estado del anfitrión, que describe la misma ronda en curso (él
+// ES el jugador en el solo): la ronda sale del estado principal y el «me»
+// de la tabla de puntos. La síntesis no trae las opciones del quiz (eso
+// sería hacer trampa: solo viven en la vista real), así que el panel de
+// preguntas espera a la vista real — que al llegar dispara la
+// reconstrucción vía pvSig — pero el DISCO jamás desaparece con una ronda
+// abierta, y el HUD tampoco.
+function hostPv(st) {
+  if (!st) return null;
+  const pv = st.playerView;
+  const pvStale = Boolean(pv && pv.round && st.round && pv.round.startedAt !== st.round.startedAt);
+  if (pv && pv.me && !pvStale) return pv;
+  let me = null;
+  const standings = st.standings || [];
+  if (session && session.playerId != null) me = standings.find((p) => p.id === session.playerId) || null;
+  if (!me && lastPlayerView && lastPlayerView.code === st.code && lastPlayerView.view && lastPlayerView.view.me) {
+    const lm = lastPlayerView.view.me;
+    me = standings.find((p) => p.id === lm.id) || { id: lm.id, name: lm.name, points: lm.points, toWin: lm.toWin, status: lm.status };
+  }
+  if (!me && pv && pv.me) me = pv.me;
+  if (!me && session && session.name) me = standings.find((p) => p.name === session.name) || null;
+  if (!me) return pvStale ? null : pv || null;
+  return {
+    code: st.code, phase: st.phase, mode: st.mode, variant: st.variant,
+    announcement: st.announcement, playerCount: st.playerCount, winner: st.winner,
+    standings: st.standings, solo: st.solo, marathon: st.marathon, duel: st.duel,
+    round: st.round,
+    me: { id: me.id, name: me.name, points: me.points, toWin: me.toWin, status: me.status },
+    _synth: true,
+  };
+}
+
 function renderHost() {
   const st = state;
+  const epv = hostPv(st); // vista de jugador efectiva: real o sintetizada (arreglo A)
   let html = `<h1>Music <span class="gold">King</span> 👑</h1><p class="sub">Pantalla principal · Sala</p><div class="code">${esc(st.code)}</div>`;
   html += `<p class="center judge-line">Código de juez: <span class="code small">${esc(st.judgeCode || "")}</span></p>`;
   html += entrySlotHtml();
-  if (st.phase === "playing" && st.playerView) html += hudHtml(st.playerView);
+  if (st.phase === "playing" && epv) html += hudHtml(epv);
   if (st.announcement) html += `<div class="announce">${esc(st.announcement)}</div>`;
   if (st.phase === "lobby") {
     const minPlayers = st.mode === "solo" ? 1 : 2;
@@ -1291,18 +1387,23 @@ function renderHost() {
   } else if (st.mode === "solo" && st.variant === "marathon") {
     // Quiz Maratón en la pantalla principal: el material suena/se ve aquí y
     // las opciones llegan por la vista de jugador (sin disco).
-    if (st.playerView && st.playerView.me) html += marathonInfoHtml(st.playerView);
+    if (epv && epv.me) html += marathonInfoHtml(epv);
     html += challengeHtml(st.round, true);
-    if (st.playerView) html += marathonPanelHtml(st.playerView);
+    if (epv) html += marathonPanelHtml(epv);
   } else if (st.mode === "solo") {
     // El elemento central del modo timed: la cuenta regresiva de los
     // 2 minutos, en grande.
     if (st.solo && st.solo.endsAt) html += `<div class="big-timer" id="big-timer">⏱️ ${fmtTime(Math.max(0, st.solo.endsAt - Date.now()))}</div>`;
     html += challengeHtml(st.round, true);
-    // Disco y opción múltiple del anfitrión-jugador (juega desde esta pantalla)
-    if (session.playerToken && st.playerView && st.playerView.me) {
-      html += `<div class="card"><div class="mypoints"><div class="num" id="my-points-num">${st.playerView.me.points}</div><div class="lbl" id="my-points-lbl">puntos</div></div>${discHtml(st.playerView)}</div>`;
-      html += quizPanelHtml(st.playerView);
+    // Disco y opción múltiple del anfitrión-jugador (juega desde esta pantalla).
+    // Con la vista efectiva (arreglo A) el disco se pinta SIEMPRE que haya
+    // ronda y el anfitrión juegue, aunque el fetch extra haya fallado: el
+    // quiz espera a la vista real (trae las opciones), el disco no.
+    if (session.playerToken && epv && epv.me) {
+      html += `<div class="card"><div class="mypoints"><div class="num" id="my-points-num">${epv.me.points}</div><div class="lbl" id="my-points-lbl">puntos</div></div>${discHtml(epv)}</div>`;
+      html += quizPanelHtml(epv);
+    } else if (session.playerToken) {
+      html += `<div class="card center"><p class="instr">⏳ Cargando tu disco…</p></div>`;
     }
   } else {
     html += battleLineHtml(st);
@@ -1311,8 +1412,10 @@ function renderHost() {
       html += `<button class="secondary" id="btn-close">⏭️ Siguiente</button>`;
     }
     // Disco del anfitrión-jugador
-    if (session.playerToken && st.playerView && st.playerView.me) {
-      html += `<div class="card"><div class="mypoints"><div class="num" id="my-points-num">${st.playerView.me.points}</div><div class="lbl" id="my-points-lbl">puntos · te faltan ${st.playerView.me.toWin}</div></div>${discHtml(st.playerView)}</div>`;
+    if (session.playerToken && epv && epv.me) {
+      html += `<div class="card"><div class="mypoints"><div class="num" id="my-points-num">${epv.me.points}</div><div class="lbl" id="my-points-lbl">puntos · te faltan ${epv.me.toWin}</div></div>${discHtml(epv)}</div>`;
+    } else if (session.playerToken) {
+      html += `<div class="card center"><p class="instr">⏳ Cargando tu disco…</p></div>`;
     }
   }
   html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings, st.mode)}</div>`;
@@ -1347,7 +1450,7 @@ function renderHost() {
   if (hj) hj.onclick = async () => {
     const name = document.getElementById("host-name").value.trim();
     if (!name) return alert("Escribe tu nombre");
-    try { const out = await api("/api/hostJoin", { code: session.code, hostToken: session.token, name }); rememberName(name); blurActiveInput(); session.playerToken = out.token; session.name = name; saveSession(); fetchState(); }
+    try { const out = await api("/api/hostJoin", { code: session.code, hostToken: session.token, name }); rememberName(name); blurActiveInput(); session.playerToken = out.token; session.playerId = out.playerId; session.name = name; saveSession(); fetchState(); }
     catch (e) { alert(e.message); }
   };
   const start = document.getElementById("btn-start");
@@ -1394,7 +1497,7 @@ function tickUpdate() {
   const hc = document.getElementById("hud-clock");
   const hp = document.getElementById("hud-points");
   if (hc || hp) {
-    const pvHud = session.role === "player" ? state : state.playerView;
+    const pvHud = session.role === "player" ? state : hostPv(state);
     const t = pvHud ? hudTexts(pvHud) : null;
     if (t) {
       if (hc && hc.textContent !== t.clock) hc.textContent = t.clock;
@@ -1433,7 +1536,7 @@ function tickUpdate() {
     if (html !== helpAudioCache) { ha.innerHTML = html; helpAudioCache = html; wireAudioButtons(); }
   }
   // Puntos propios y estado del disco (jugador, o anfitrión que también juega).
-  const pv = session.role === "player" ? state : state.playerView;
+  const pv = session.role === "player" ? state : hostPv(state);
   if (pv && pv.me) {
     const num = document.getElementById("my-points-num");
     if (num) num.textContent = String(pv.me.points);
@@ -1482,7 +1585,16 @@ function render() {
   // el pointerdown y el click hace que iOS descarte el click (toque comido
   // = la otra cara del atorón). Se aplaza al soltar; el estado no se pierde
   // (vive en el servidor y el siguiente tick pinta lo mismo).
-  if (pointerDownNow && lastFullSig !== "") {
+  // PERO el aplazamiento tiene TOPE (1.5 s): si el pointerup se perdió
+  // (soltar fuera de la ventana, un diálogo, cambiar de app), la bandera
+  // quedaba pegada y render() aplazaba EN BUCLE para siempre — pantalla
+  // congelada en el último estado, reloj parado y SIN banner (el polling
+  // estaba sano; era el pintado el que nunca llegaba). Un toque real no
+  // dura 1.5 s: pasado el tope se reconstruye aunque el «dedo» siga
+  // marcado. Y mientras se aplaza, tickUpdate() sí corre: los relojes de
+  // la pantalla viva no se congelan.
+  if (pointerDownNow && lastFullSig !== "" && Date.now() - pointerDownSince <= 1500) {
+    tickUpdate();
     if (!renderDeferred) {
       renderDeferred = true;
       setTimeout(() => { renderDeferred = false; try { render(); } catch { /* reintenta el polling */ } }, 400);

@@ -1,23 +1,27 @@
-/* Music King — tema oscuro premium tipo app de música.
-   Fondo con degradados suaves, tarjetas de cristal (translúcidas + blur +
-   borde luminoso), UN acento dorado con brillo en degradado, botones grandes
-   y redondeados con micro-animación al toque, y el disco como vinilo real.
+/* Music King — negro puro + onda de sonido azul eléctrico (identidad
+   elegida por Luis, 2026-12-17: el dorado sobre morado «no se le hace
+   moderno»). Fondo negro con la onda de partículas azules (wave-bg.webp)
+   atenuada en la entrada y los modos, y apenas insinuada en la pantalla
+   de juego; tarjetas de cristal oscuro con bordes azulados tenues, texto
+   blanco y UN acento azul eléctrico/cian en degradado. El dorado
+   desapareció por completo de la interfaz (las clases .gold que genera
+   app.js conservan su nombre por contrato, pero pintan en azul).
    Los nombres de clases son contrato con public/app.js y con las pruebas:
    no renombrar sin actualizar ambos. */
 :root {
-  --bg: #070512;
-  --ink: #0d0a1f;
-  --gold: #f5c542;
-  --gold-hi: #ffedb3;
-  --gold-lo: #cf8f12;
-  --gold-ink: #241a00;
-  --gold-pale: #ffe9a8;
-  --muted: #b9b2d9;
-  --line: rgba(255, 255, 255, .13);
-  --glass: linear-gradient(165deg, rgba(255, 255, 255, .075), rgba(255, 255, 255, .028));
-  --gold-grad: linear-gradient(160deg, var(--gold-hi) 0%, var(--gold) 48%, var(--gold-lo) 100%);
-  --shadow-card: 0 18px 42px rgba(0, 0, 0, .45), inset 0 1px 0 rgba(255, 255, 255, .12);
-  --shadow-btn: 0 12px 26px rgba(245, 197, 66, .22), inset 0 1px 0 rgba(255, 255, 255, .55), inset 0 -2px 6px rgba(146, 96, 0, .35);
+  --bg: #000;
+  --ink: #020a12;
+  --accent: #31bfff;
+  --accent-hi: #b3ecff;
+  --accent-lo: #0a6cff;
+  --accent-ink: #02131f;
+  --accent-pale: #bfe9ff;
+  --muted: #9db8c8;
+  --line: rgba(120, 200, 255, .20);
+  --glass: linear-gradient(165deg, rgba(110, 190, 255, .08), rgba(3, 10, 20, .50));
+  --accent-grad: linear-gradient(160deg, var(--accent-hi) 0%, var(--accent) 48%, var(--accent-lo) 100%);
+  --shadow-card: 0 18px 42px rgba(0, 0, 0, .55), inset 0 1px 0 rgba(160, 220, 255, .10);
+  --shadow-btn: 0 12px 26px rgba(49, 191, 255, .25), inset 0 1px 0 rgba(255, 255, 255, .45), inset 0 -2px 6px rgba(3, 60, 120, .35);
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 /* scrollbar-gutter: el ancho útil no cambia cuando la barra de scroll
@@ -29,12 +33,23 @@ body {
   color: #fff;
   min-height: 100vh;
   background:
-    radial-gradient(1100px 520px at 85% -10%, rgba(245, 197, 66, .14), rgba(245, 197, 66, 0) 60%),
-    radial-gradient(900px 620px at -10% 22%, rgba(124, 77, 255, .20), rgba(124, 77, 255, 0) 62%),
-    radial-gradient(1000px 700px at 50% 115%, rgba(64, 32, 140, .28), rgba(64, 32, 140, 0) 65%),
+    radial-gradient(1100px 520px at 85% -10%, rgba(49, 191, 255, .07), rgba(49, 191, 255, 0) 60%),
+    radial-gradient(1000px 700px at 50% 115%, rgba(0, 80, 200, .10), rgba(0, 80, 200, 0) 65%),
     var(--bg);
   background-attachment: fixed;
 }
+/* La onda azul de partículas (wave-bg.webp) como fondo: capa fija tras
+   todo, atenuada con un velo negro para que el texto mande. En la
+   pantalla de juego (clase in-game en #app) se apaga a un susurro: ahí
+   no debe distraer. La URL lleva ?v= como los demás assets (anti-caché). */
+body::before {
+  content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background:
+    linear-gradient(180deg, rgba(0, 0, 0, .50), rgba(0, 0, 0, .72) 55%, rgba(0, 0, 0, .86)),
+    url("/wave-bg.webp?v=20261217-6") center 22% / cover no-repeat;
+  opacity: .62;
+}
+body:has(#app.in-game)::before { opacity: .13; }
 #app { max-width: 760px; margin: 0 auto; padding: 26px 16px 60px; }
 
 /* Entrada de pantalla: fade/slide suave SOLO al navegar (la clase la pone el
@@ -47,7 +62,7 @@ body {
 @keyframes mk-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
 
 h1 { font-size: 3rem; font-weight: 800; text-align: center; letter-spacing: .01em; margin: 20px 0 6px; text-shadow: 0 6px 30px rgba(0, 0, 0, .5); }
-h1 .gold { background: var(--gold-grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+h1 .gold { background: var(--accent-grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
 h2 { font-size: 1.55rem; font-weight: 750; margin: 16px 0 8px; }
 .sub { text-align: center; color: var(--muted); font-size: 1.12rem; letter-spacing: .02em; margin-bottom: 22px; }
 /* Paso 1 del inicio: solo la pregunta, el campo y Continuar (minimalismo). */
@@ -68,22 +83,22 @@ h2 { font-size: 1.55rem; font-weight: 750; margin: 16px 0 8px; }
   margin: 14px 0;
   box-shadow: var(--shadow-card);
 }
-label { display: block; font-size: 1.05rem; margin: 14px 0 6px; color: #ddd8f5; }
+label { display: block; font-size: 1.05rem; margin: 14px 0 6px; color: #cfe6f5; }
 input {
   width: 100%; font-size: 1.4rem; padding: 15px 16px; border-radius: 16px;
   border: 1.5px solid rgba(255, 255, 255, .16);
-  background: rgba(9, 7, 22, .66); color: #fff; text-transform: uppercase;
+  background: rgba(2, 10, 18, .66); color: #fff; text-transform: uppercase;
   outline: none; transition: border-color .15s ease, box-shadow .15s ease;
 }
 input.name { text-transform: none; }
-input:focus { border-color: var(--gold); box-shadow: 0 0 0 4px rgba(245, 197, 66, .22); }
+input:focus { border-color: var(--accent); box-shadow: 0 0 0 4px rgba(49, 191, 255, .22); }
 /* Campo resaltado cuando una validación lo marca (p. ej. nombre vacío):
    el error se VE en el campo, además del banner en pantalla. */
 input.field-error { border-color: rgba(255, 96, 96, .85); box-shadow: 0 0 0 4px rgba(255, 96, 96, .25); }
 button {
   font-size: 1.25rem; font-weight: 750; border: none; border-radius: 18px;
   padding: 16px 20px; cursor: pointer; width: 100%; margin-top: 12px;
-  background: var(--gold-grad); color: var(--gold-ink); box-shadow: var(--shadow-btn);
+  background: var(--accent-grad); color: var(--accent-ink); box-shadow: var(--shadow-btn);
   transition: transform .12s ease, box-shadow .12s ease, filter .12s ease;
   -webkit-tap-highlight-color: transparent; touch-action: manipulation;
 }
@@ -93,8 +108,8 @@ button.secondary {
   color: #fff; border: 1px solid var(--line);
   box-shadow: 0 10px 22px rgba(0, 0, 0, .35), inset 0 1px 0 rgba(255, 255, 255, .14);
 }
-button.purple { background: var(--gold-grad); color: var(--gold-ink); }
-button.green { background: var(--gold-grad); color: var(--gold-ink); }
+button.purple { background: var(--accent-grad); color: var(--accent-ink); }
+button.green { background: var(--accent-grad); color: var(--accent-ink); }
 button:disabled { opacity: .38; cursor: not-allowed; box-shadow: none; }
 button:disabled:active { transform: none; }
 button.small { width: auto; font-size: 1rem; padding: 9px 14px; margin-top: 6px; }
@@ -102,8 +117,8 @@ button.big-btn {
   font-size: 1.6rem; font-weight: 800; padding: 24px 20px; border-radius: 24px; margin-top: 16px;
   letter-spacing: .01em;
 }
-button:focus-visible, input:focus-visible { outline: 2px solid rgba(245, 197, 66, .75); outline-offset: 2px; }
-.share-link { word-break: break-all; color: var(--gold); font-size: 1.05rem; margin: 6px 0 4px; }
+button:focus-visible, input:focus-visible { outline: 2px solid rgba(49, 191, 255, .75); outline-offset: 2px; }
+.share-link { word-break: break-all; color: var(--accent); font-size: 1.05rem; margin: 6px 0 4px; }
 /* min-height: la tarjeta de récords reserva su espacio ANTES de que el
    fetch resuelva, para que al llenarse no empuje el resto de la pantalla. */
 #records-card { opacity: .92; min-height: 148px; }
@@ -111,8 +126,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(245, 197, 66
 #records-card p { color: var(--muted); }
 .code {
   font-size: 3rem; font-weight: 800; letter-spacing: .35em; text-align: center;
-  background: var(--gold-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
-  filter: drop-shadow(0 4px 18px rgba(245, 197, 66, .30));
+  background: var(--accent-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 4px 18px rgba(49, 191, 255, .30));
 }
 .code.small { font-size: 1.7rem; letter-spacing: .2em; }
 .msg { text-align: center; font-size: 1.2rem; margin: 10px 0; min-height: 1.4em; }
@@ -132,16 +147,16 @@ th, td { padding: 10px 8px; text-align: left; border-bottom: 1px solid rgba(255,
 th { color: var(--muted); font-size: .88rem; font-weight: 700; text-transform: uppercase; letter-spacing: .09em; }
 tbody tr:last-child td, table tr:last-child td { border-bottom: none; }
 tr.leader td {
-  background: linear-gradient(90deg, rgba(245, 197, 66, .20), rgba(245, 197, 66, .04));
-  border-bottom-color: rgba(245, 197, 66, .35);
+  background: linear-gradient(90deg, rgba(49, 191, 255, .20), rgba(49, 191, 255, .04));
+  border-bottom-color: rgba(49, 191, 255, .35);
 }
-tr.leader td:first-child { color: var(--gold); font-weight: 800; border-radius: 12px 0 0 12px; }
+tr.leader td:first-child { color: var(--accent); font-weight: 800; border-radius: 12px 0 0 12px; }
 tr.leader td:last-child { border-radius: 0 12px 12px 0; }
 .bar { background: rgba(255, 255, 255, .10); border-radius: 999px; height: 12px; overflow: hidden; min-width: 70px; }
-.bar > div { background: var(--gold-grad); height: 100%; border-radius: 999px; box-shadow: 0 0 10px rgba(245, 197, 66, .45); transition: width .45s ease; }
+.bar > div { background: var(--accent-grad); height: 100%; border-radius: 999px; box-shadow: 0 0 10px rgba(49, 191, 255, .45); transition: width .45s ease; }
 .badge { font-size: .85rem; font-weight: 700; padding: 3px 10px; border-radius: 999px; background: rgba(255, 255, 255, .10); border: 1px solid var(--line); white-space: nowrap; }
-.badge.king { background: var(--gold-grad); color: var(--gold-ink); border: none; box-shadow: 0 4px 12px rgba(245, 197, 66, .35); }
-.badge.challenger { background: rgba(255, 233, 168, .16); color: var(--gold-pale); border-color: rgba(255, 233, 168, .4); }
+.badge.king { background: var(--accent-grad); color: var(--accent-ink); border: none; box-shadow: 0 4px 12px rgba(49, 191, 255, .35); }
+.badge.challenger { background: rgba(174, 233, 255, .14); color: var(--accent-pale); border-color: rgba(174, 233, 255, .35); }
 
 .lyric { font-size: 1.5rem; font-weight: 600; line-height: 1.4; text-align: center; padding: 10px 6px; text-shadow: 0 4px 22px rgba(0, 0, 0, .45); }
 /* aspect-ratio: la caja de la foto queda reservada antes de que la imagen
@@ -149,21 +164,30 @@ tr.leader td:last-child { border-radius: 0 12px 12px 0; }
    max-height en vh: la foto nunca pasa del 30% de la pantalla — la
    pantalla de juego debe caber en UNA pantalla de teléfono (nota 2). */
 .photo { width: 100%; aspect-ratio: 4 / 3; max-height: 30vh; object-fit: contain; border-radius: 20px; background: #000; border: 1px solid var(--line); box-shadow: 0 16px 36px rgba(0, 0, 0, .5); }
-.cat { text-align: center; font-size: 1.28rem; color: var(--gold); font-weight: 800; letter-spacing: .14em; text-shadow: 0 0 18px rgba(245, 197, 66, .35); }
+.cat { text-align: center; font-size: 1.28rem; color: var(--accent); font-weight: 800; letter-spacing: .14em; text-shadow: 0 0 18px rgba(49, 191, 255, .35); }
 .instr { text-align: center; font-size: 1.35rem; margin: 6px 0; }
 .big-timer {
   font-size: 2.3rem; font-weight: 800; text-align: center; margin: 2px 0 6px; line-height: 1.1;
   font-variant-numeric: tabular-nums;
-  background: var(--gold-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
-  filter: drop-shadow(0 4px 20px rgba(245, 197, 66, .30));
+  background: var(--accent-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 4px 20px rgba(49, 191, 255, .30));
 }
 .mypoints { text-align: center; margin: 8px 0; }
 .mypoints .num {
   font-size: 3rem; font-weight: 800; line-height: 1;
-  background: var(--gold-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
-  filter: drop-shadow(0 4px 18px rgba(245, 197, 66, .28));
+  background: var(--accent-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 4px 18px rgba(49, 191, 255, .28));
 }
-.mypoints .lbl { font-size: 1.2rem; color: #ddd8f5; }
+.mypoints .lbl { font-size: 1.2rem; color: #cfe6f5; }
+
+/* Corona chistosa de la pantalla final: emoji enorme y el título en
+   grande con el degradado de acento, junto al resultado de la partida. */
+.crown-emoji { font-size: 3.4rem; line-height: 1.15; }
+.crown-title {
+  font-size: 2rem; font-weight: 800; line-height: 1.2; margin: 2px 0 4px;
+  background: var(--accent-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 4px 18px rgba(49, 191, 255, .30));
+}
 
 /* Disco de vinilo = buzzer: surcos radiales, un brillo cónico que SÍ muestra
    el giro (los surcos son simétricos al rotar) y etiqueta central dorada con
@@ -188,15 +212,15 @@ tr.leader td:last-child { border-radius: 0 12px 12px 0; }
 .disc.spinning::before { animation: spin 3.2s linear infinite; }
 .disc .label {
   position: relative; z-index: 1; width: 44%; aspect-ratio: 1; border-radius: 50%;
-  background: radial-gradient(circle at 34% 28%, var(--gold-hi), var(--gold) 56%, var(--gold-lo));
-  color: var(--gold-ink);
-  box-shadow: inset 0 0 0 2px rgba(122, 74, 0, .38), inset 0 -6px 14px rgba(122, 74, 0, .30), 0 5px 16px rgba(0, 0, 0, .5);
+  background: radial-gradient(circle at 34% 28%, var(--accent-hi), var(--accent) 56%, var(--accent-lo));
+  color: var(--accent-ink);
+  box-shadow: inset 0 0 0 2px rgba(2, 60, 110, .38), inset 0 -6px 14px rgba(2, 60, 110, .30), 0 5px 16px rgba(0, 0, 0, .5);
   display: flex; align-items: center; justify-content: center; text-align: center;
   font-size: 1.18rem; font-weight: 800; line-height: 1.15; padding: 10px;
 }
-.disc.gold { box-shadow: 0 26px 54px rgba(0, 0, 0, .65), 0 0 44px rgba(245, 197, 66, .28), inset 0 0 0 1px rgba(245, 197, 66, .35), inset 0 0 70px rgba(0, 0, 0, .85); }
-.disc.gold .label { background: radial-gradient(circle at 34% 28%, #fff3c4, var(--gold) 52%, #e0a81c); }
-.disc.green .label { background: radial-gradient(circle at 34% 28%, #fff8dc, var(--gold-pale) 58%, #ecc85e); }
+.disc.gold { box-shadow: 0 26px 54px rgba(0, 0, 0, .65), 0 0 44px rgba(49, 191, 255, .28), inset 0 0 0 1px rgba(49, 191, 255, .35), inset 0 0 70px rgba(0, 0, 0, .85); }
+.disc.gold .label { background: radial-gradient(circle at 34% 28%, #eafcff, var(--accent) 52%, #0a6cff); }
+.disc.green .label { background: radial-gradient(circle at 34% 28%, #f2feff, var(--accent-pale) 58%, #7fd4ff); }
 .disc:disabled { opacity: .45; cursor: not-allowed; filter: saturate(.55); }
 .disc:disabled:active { transform: none; }
 .disc:not(:disabled):active { transform: scale(.965); }
@@ -214,7 +238,7 @@ tr.leader td:last-child { border-radius: 0 12px 12px 0; }
   position: fixed; z-index: 60; pointer-events: none;
   font-size: .95rem; font-weight: 750; line-height: 1.25;
   padding: 6px 12px; border-radius: 999px;
-  background: rgba(13, 10, 31, .85); border: 1px solid var(--line);
+  background: rgba(2, 10, 18, .88); border: 1px solid var(--line);
   -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
   color: #fff; font-variant-numeric: tabular-nums;
   box-shadow: 0 8px 20px rgba(0, 0, 0, .4);
@@ -234,12 +258,12 @@ tr.leader td:last-child { border-radius: 0 12px 12px 0; }
 
 .part-btns { display: grid; gap: 10px; margin-top: 10px; }
 .part-btn {
-  background: rgba(9, 7, 22, .55); color: #fff;
+  background: rgba(2, 10, 18, .55); color: #fff;
   border: 1.5px solid rgba(255, 255, 255, .16);
   box-shadow: 0 8px 18px rgba(0, 0, 0, .30), inset 0 1px 0 rgba(255, 255, 255, .08);
 }
-.part-btn.on { background: var(--gold-grad); color: var(--gold-ink); border-color: rgba(255, 237, 179, .8); box-shadow: var(--shadow-btn); }
-.quiz-label { font-size: 1.22rem; font-weight: 750; color: var(--gold); margin: 18px 0 2px; letter-spacing: .02em; }
+.part-btn.on { background: var(--accent-grad); color: var(--accent-ink); border-color: rgba(174, 233, 255, .8); box-shadow: var(--shadow-btn); }
+.quiz-label { font-size: 1.22rem; font-weight: 750; color: var(--accent); margin: 18px 0 2px; letter-spacing: .02em; }
 .opt { margin-top: 0; text-align: left; }
 .answers { font-size: 1.38rem; line-height: 1.6; text-align: center; }
 .hidden { display: none; }
