@@ -6,7 +6,7 @@ const audio = document.getElementById("audio");
 
 // Versión del cliente: se muestra discreta al pie de la pantalla de modos y
 // DEBE coincidir con el ?v= de index.html (se suben juntos en cada despliegue).
-const CLIENT_VERSION = "v20261217-3";
+const CLIENT_VERSION = "v20261217-4";
 
 // ---------- storage blindado ----------
 // TODO acceso a localStorage va envuelto en try/catch: un webview que lanza
@@ -36,7 +36,7 @@ function loadSession() {
 let session = loadSession(); // {role, code, token, playerToken, name}
 let state = null;
 let pollTimer = null;
-let confirmParts = { title: false, artist: false, decade: false };
+let confirmParts = { title: false, artist: false };
 let confirmKey = "";
 let answersRevealed = false;
 let revealKey = "";
@@ -49,6 +49,15 @@ let quizChoices = {};
 let quizKey = "";
 let soloCloseKey = ""; // clave de la ronda ya cerrada por tiempo (una sola vez)
 const SOLO_MS = 10000;
+// Envío del quiz (nota 3): el Confirmar se deshabilita mientras envía y un
+// fallo se pinta EN EL PANEL (nada de alert invisible): las elecciones se
+// conservan y basta tocar Confirmar otra vez.
+let quizSending = false;
+let quizError = "";
+// Quiz Maratón: envío de la respuesta directa y reloj de timeout por pregunta.
+let mSending = false;
+let mError = "";
+let mTimeoutKey = ""; // pregunta ya reportada como timeout (una sola vez)
 // Simplificación de la entrada (2026-12-16): el inicio son 3 botones enormes y
 // las secciones de grupo/juez se despliegan solo al tocarlos.
 let homeSection = null; // null | "group" | "judge"
@@ -73,7 +82,7 @@ let quickPrevia = false; // pantalla previa simple del camino rápido individual
 //   un campo que avanza con el tiempo haría «cambiar» la firma en cada tick y
 //   reabriría el bucle de reconstrucciones).
 // - En los ticks de la MISMA pantalla, tickUpdate() actualiza EN SITIO solo
-//   los textos que sí corren con el reloj (cuenta del minuto, cuenta de los
+//   los textos que sí corren con el reloj (cuenta de los 2 minutos, cuenta de los
 //   10 s, puntos) y estados puntuales (disco, aviso de audio): no se reemplaza
 //   ningún nodo estructural, así que nada brinca, nada se recarga y los
 //   botones responden al primer toque sin guardas de foco/pulsación.
@@ -98,6 +107,7 @@ function screenSig() {
     quickPrevia ? "previa" : "",
     state.phase || "",
     state.mode || "",
+    state.variant || "",
     state.announcement || "",
     state.playerCount || 0,
     session.playerToken ? "hp" : "",
@@ -111,8 +121,12 @@ function screenSig() {
 function uiSig() {
   return [
     answersRevealed ? "rev:" + revealKey : "",
-    confirmKey + ":" + (confirmParts.title ? 1 : 0) + (confirmParts.artist ? 1 : 0) + (confirmParts.decade ? 1 : 0),
-    quizKey + ":" + ["title", "artist", "decade"].map((p) => quizChoices[p] || "").join(","),
+    confirmKey + ":" + (confirmParts.title ? 1 : 0) + (confirmParts.artist ? 1 : 0),
+    quizKey + ":" + ["title", "artist"].map((p) => quizChoices[p] || "").join(","),
+    quizSending ? "qs" : "",
+    quizError || "",
+    mSending ? "ms" : "",
+    mError || "",
     homeSection || "",
   ].join("|");
 }
@@ -131,7 +145,7 @@ function soloExpired(r) {
 function soloRemaining(r) {
   return Math.max(0, Math.ceil((SOLO_MS - (Date.now() - r.startedAt)) / 1000));
 }
-// ¿Ya se acabó el minuto total de la partida individual?
+// ¿Ya se acabaron los 2 minutos de la partida individual?
 function soloGameUp(st) {
   return Boolean(st && st.solo && st.solo.endsAt && Date.now() >= st.solo.endsAt);
 }
@@ -146,6 +160,20 @@ function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => (
 let memName = "";
 function savedName() { return storageGet("mk-name") || memName; }
 function rememberName(n) { if (!n) return; memName = n; storageSet("mk-name", n); }
+
+// Nota 9 (no repetición entre partidas): al terminar una partida solo, el
+// servidor expone los ids jugados (playedSongIds); se guardan aquí y se
+// pasan al empezar la siguiente partida solo para que el servidor los
+// siembre como exclusión (no se repiten hasta agotar el resto).
+function lastGameSongIds() {
+  try {
+    const v = JSON.parse(storageGet("mk-last-songs") || "[]");
+    return Array.isArray(v) ? v.filter((n) => Number.isInteger(n)) : [];
+  } catch { return []; }
+}
+function rememberPlayedSongs(ids) {
+  if (Array.isArray(ids) && ids.length) storageSet("mk-last-songs", JSON.stringify(ids.slice(0, 2000)));
+}
 
 // Unirse por link: ?sala=XXXX en la URL abre directo la sección de grupo con
 // el código ya puesto.
@@ -185,6 +213,9 @@ async function fetchState() {
       return;
     }
     state = await r.json();
+    // Nota 9: si la partida solo terminó, se guardan sus canciones para
+    // excluirlas de la siguiente partida de este jugador.
+    if (state.phase === "finished" && state.mode === "solo" && state.playedSongIds) rememberPlayedSongs(state.playedSongIds);
     // Si el anfitrión también es jugador, pedimos su vista de jugador para el
     // disco. Es un EXTRA: si esta vista falla (red, 500, JSON roto) NO tumba
     // el estado principal — se conserva la última vista buena de ESTA sala y
@@ -211,6 +242,7 @@ async function fetchState() {
   // siempre aunque la sala sí se hubiera creado.
   try { handleAudio(); } catch { /* el audio nunca bloquea la pantalla */ }
   try { checkSoloClocks(); } catch { /* los relojes tampoco */ }
+  try { checkMarathonClock(); } catch { /* ni el del maratón */ }
   // render() decide: si la firma cambió se construye la pantalla nueva
   // (SIEMPRE, haya foco en un input o no — el candado de iOS); si es la
   // misma pantalla, solo se actualizan en sitio los relojes y puntos.
@@ -225,16 +257,18 @@ function startPolling() {
   pollTimer = setInterval(fetchState, 1000);
 }
 
-let soloEndKey = ""; // la partida solo ya se cerró por fin del minuto (una sola vez)
+let soloEndKey = ""; // la partida solo ya se cerró por fin del tiempo (una sola vez)
 
-// Relojes del modo solo (solo actúa el cliente anfitrión):
-// 1) Fin del minuto total: si no hay quiz abierto, la partida se cierra de
+// Relojes del modo solo timed (solo actúa el cliente anfitrión):
+// 1) Fin de los 2 minutos: si no hay quiz abierto, la partida se cierra de
 //    inmediato; si hay quiz abierto, se espera a que el jugador confirme
-//    (el servidor califica ese quiz y cierra la partida ahí mismo).
+//    (el servidor califica ese quiz y cierra la partida ahí mismo). Como
+//    respaldo, el servidor también finaliza solo (nota 5).
 // 2) Canción muerta: la ronda "open" pasó de 10 s sin que nadie apretara.
+// El Maratón NO pasa por aquí: no tiene reloj total ni disco.
 function checkSoloClocks() {
   if (!session || session.role !== "host") return;
-  if (!state || state.mode !== "solo" || state.phase !== "playing" || !state.round) return;
+  if (!state || state.mode !== "solo" || state.variant === "marathon" || state.phase !== "playing" || !state.round) return;
   if (soloGameUp(state)) {
     if (state.round.stage !== "open") return; // quiz abierto: se cierra al confirmar
     const key = "end|" + state.code + "|" + state.startedAt;
@@ -252,7 +286,7 @@ function checkSoloClocks() {
 // (la guarda vive fuera del DOM: sobrevive a los re-render).
 function checkSoloTimeout() {
   if (!session || session.role !== "host") return;
-  if (!state || state.mode !== "solo" || state.phase !== "playing" || !state.round) return;
+  if (!state || state.mode !== "solo" || state.variant === "marathon" || state.phase !== "playing" || !state.round) return;
   const r = state.round;
   if (!soloExpired(r)) return;
   const key = state.code + "|" + r.startedAt;
@@ -260,6 +294,24 @@ function checkSoloTimeout() {
   soloCloseKey = key;
   audio.pause();
   api("/api/closeSong", { code: session.code, token: session.token }).then(() => fetchState()).catch(() => {});
+}
+
+// Reloj del Quiz Maratón: cada pregunta vive 10 s; si nadie respondió, el
+// cliente que la está viendo (anfitrión o el propio jugador) reporta el
+// timeout UNA vez por pregunta y el servidor descuenta la vida y avanza.
+// El servidor ignora reportes de preguntas viejas (startedAt no coincide).
+function checkMarathonClock() {
+  if (!session || !state || state.mode !== "solo" || state.variant !== "marathon") return;
+  if (state.phase !== "playing" || !state.round || state.round.stage !== "open") return;
+  const r = state.round;
+  if (!soloExpired(r)) return;
+  const token = session.role === "player" ? session.token : session.playerToken;
+  if (!token) return;
+  const key = state.code + "|m|" + r.startedAt;
+  if (mTimeoutKey === key) return;
+  mTimeoutKey = key;
+  audio.pause();
+  api("/api/answer", { code: session.code, token, timeout: true, startedAt: r.startedAt }).then(() => fetchState()).catch(() => {});
 }
 
 // ---------- audio (solo suena en la pantalla principal) ----------
@@ -314,8 +366,17 @@ function wireAudioButtons() {
   };
   const skip = document.getElementById("btn-audio-skip");
   if (skip) skip.onclick = async () => {
-    // Salto por falla técnica: el servidor no castiga (ni puntos ni racha).
-    try { await api("/api/closeSong", { code: session.code, token: session.token, techSkip: true }); fetchState(); }
+    // Salto por falla técnica: el servidor no castiga (ni puntos ni racha;
+    // en el maratón tampoco cuesta vida).
+    try {
+      if (state && state.variant === "marathon" && state.round) {
+        const token = session.role === "player" ? session.token : session.playerToken;
+        await api("/api/answer", { code: session.code, token, techSkip: true, startedAt: state.round.startedAt });
+      } else {
+        await api("/api/closeSong", { code: session.code, token: session.token, techSkip: true });
+      }
+      fetchState();
+    }
     catch (e) { alert(e.message); }
   };
 }
@@ -386,14 +447,18 @@ function restoreInputs(snap) {
 // El nombre va POR PASOS y cada pantalla lleva lo mínimo («así se confunde
 // menos»): Paso 1 — solo «¿Cómo te llamas?», el campo y «Continuar», nada
 // más. Paso 2 — la línea discreta «Juegas como <nombre> · cambiar», los 3
-// botones de modo y los récords abajo. Si ya hay nombre guardado se entra
-// directo al paso 2; «cambiar» regresa al paso 1 con el campo editable.
-// nameStep fuerza el paso 1 aunque haya nombre guardado (al tocar cambiar).
-let nameStep = false;
+// botones de modo y los récords abajo.
+// Nota 6 (Luis, misma noche): el paso 1 va SIEMPRE primero al abrir sin
+// sesión activa, AUNQUE ya haya nombre guardado (pre-llenado y editable):
+// con el salto directo a modos era «como si el paso no existiera». Por eso
+// nameStep arranca en true; «Continuar» lo baja y «cambiar» lo vuelve a
+// subir. Única excepción: aterrizar con un aviso (msg, p. ej. «Tu sesión
+// expiró») muestra el paso 2 con el aviso pintado, como siempre.
+let nameStep = true;
 function renderHome(msg) {
   quickPrevia = false;
   const snap = captureInputs();
-  if (!savedName() || nameStep) {
+  if ((!savedName() || nameStep) && !msg) {
     // ----- Paso 1: el nombre, y nada más que el nombre -----
     app.innerHTML = `
     <h1>Music <span class="gold">King</span> 👑</h1>
@@ -607,26 +672,30 @@ async function startQuickSolo(name) {
     entryDone(btn, "🎮 Jugar solo");
   }
 }
-// Pantalla previa con nombre guardado: quién juega y UN botón gigante.
-// render() la pinta mientras la sala siga en lobby (ver render).
+// Pantalla previa: quién juega y la elección del Individual — dos botones
+// grandes y nada más (minimalista): «⏱️ 2 minutos» (la partida contra el
+// reloj) o «🏃 Maratón» (quiz sin fin, 3 vidas). Al empezar se pasan los
+// ids de la partida inmediata anterior para no repetir canciones (nota 9).
 function renderPrevia() {
   const name = (session && session.name) || savedName();
   app.innerHTML = `
     <h1>Music <span class="gold">King</span> 👑</h1>
-    <p class="sub">🎮 Individual — 1 minuto, tú contra el reloj.</p>
+    <p class="sub">🎮 Individual</p>
     ${entrySlotHtml()}
     <div class="card center">
       <p class="instr">Juegas como <b>${esc(name)}</b></p>
-      <button class="green big-btn" id="btn-quick-start">▶️ ¡A jugar!</button>
+      <p class="ask">¿Qué quieres jugar?</p>
+      <button class="green big-btn" id="btn-quick-start">⏱️ 2 minutos</button>
+      <button class="green big-btn" id="btn-quick-marathon">🏃 Maratón</button>
     </div>
     <p class="center"><button class="linkish" id="btn-quick-leave">Salir</button></p>`;
-  document.getElementById("btn-quick-start").onclick = async () => {
-    const btn = document.getElementById("btn-quick-start");
+  const startPreviaGame = async (variant, btnId, label) => {
+    const btn = document.getElementById(btnId);
     clearEntryError();
     entryProgress(btn, "Preparando…");
-    armEntryWatchdog(btn, "▶️ ¡A jugar!");
+    armEntryWatchdog(btn, label);
     try {
-      await api("/api/start", { code: session.code, hostToken: session.token });
+      await api("/api/start", { code: session.code, hostToken: session.token, variant, excludeIds: lastGameSongIds() });
       disarmEntryWatchdog();
       clearEntryError();
       quickPrevia = false;
@@ -634,9 +703,11 @@ function renderPrevia() {
     } catch (e) {
       disarmEntryWatchdog();
       entryError("No se pudo empezar: " + errMsg(e));
-      entryDone(btn, "▶️ ¡A jugar!");
+      entryDone(btn, label);
     }
   };
+  document.getElementById("btn-quick-start").onclick = () => startPreviaGame("timed", "btn-quick-start", "⏱️ 2 minutos");
+  document.getElementById("btn-quick-marathon").onclick = () => startPreviaGame("marathon", "btn-quick-marathon", "🏃 Maratón");
   document.getElementById("btn-quick-leave").onclick = () => { quickPrevia = false; session = null; saveSession(); clearInterval(pollTimer); audio.pause(); renderHome(); };
   wireEntryRetry();
 }
@@ -650,22 +721,24 @@ async function loadRecords() {
     const r = await fetch("/api/records");
     if (!r.ok) throw new Error("records");
     const rec = await r.json();
-    if (!rec.bestStreak && !rec.mostCorrect) { el.innerHTML = empty; return; }
+    if (!rec.bestStreak && !rec.mostCorrect && !rec.mostMarathon) { el.innerHTML = empty; return; }
     const row = (label, e, fmt) => e ? `<p>${label}: <b>${fmt ? fmt(e.value) : e.value}</b> — ${esc(e.name)}</p>` : `<p>${label}: todavía nadie</p>`;
     el.innerHTML = `<h2>🏆 Récords — Individual</h2>` +
       row("🔥 Racha más larga de aciertos seguidos", rec.bestStreak) +
-      row("🎯 Más aciertos en una partida", rec.mostCorrect);
+      row("🎯 Más aciertos en una partida", rec.mostCorrect) +
+      row("🏃 Más aciertos en un maratón", rec.mostMarathon);
   } catch { el.innerHTML = empty; }
 }
 
 function standingsTable(st, mode) {
   if (!st || !st.length) return "<p>Todavía no entra nadie.</p>";
   const badge = (s) => s === "king" ? '<span class="badge king">👑 En la silla</span>' : s === "challenger" ? '<span class="badge challenger">Retador</span>' : s === "bench" ? '<span class="badge">En la cola</span>' : "";
-  // En modo solo NO hay meta de 20 puntos (es 1 minuto contra el reloj): la
-  // columna «Faltan» y la barra hacia 20 no se muestran, serían texto viejo.
+  // En modo solo NO hay meta de 20 puntos (son 2 minutos contra el reloj, o
+  // el maratón de 3 vidas): la columna «Faltan» y la barra hacia 20 no se
+  // muestran, serían texto viejo.
   const soloMode = mode === "solo";
   return `<table><tr><th>#</th><th>Jugador</th><th>Pts</th>${soloMode ? "" : "<th>Faltan</th>"}<th></th></tr>` +
-    st.map((p, i) => `<tr${i === 0 ? ' class="leader"' : ""}><td>${p.place}</td><td>${esc(p.name)} ${badge(p.status)}</td><td><b>${p.points}</b></td>${soloMode ? "" : `<td>${p.toWin}</td>`}<td><div class="bar"><div style="width:${Math.min(100, p.points * 5)}%"></div></div></td></tr>`).join("") +
+    st.map((p, i) => `<tr${i === 0 ? ' class="leader"' : ""}><td>${p.place}</td><td>${esc(p.name)} ${badge(p.status)}</td><td><b>${p.points}</b></td>${soloMode ? "" : `<td>${p.toWin}</td>`}<td><div class="bar"><div style="width:${Math.max(0, Math.min(100, p.points * 5))}%"></div></div></td></tr>`).join("") +
     "</table>";
 }
 
@@ -724,14 +797,14 @@ function challengeHtml(r, isHost) {
   if (r.stage === "answer") inner += `<p class="instr">🎤 ${esc(r.answererName || "")}</p>`;
   if (r.stage === "rival") inner += `<p class="instr">😏 ¡Robo del rival!</p>`;
   if (r.stage === "bench") inner += `<p class="instr">🪑 ¡Robo de la banca!</p>`;
-  if (r.stage === "done" && r.answers) inner += `<div class="answers">Era <b>${esc(r.answers.title)}</b> — ${esc(r.answers.artist)} (${esc(r.answers.decade)})</div>`;
+  if (r.stage === "done" && r.answers) inner += `<div class="answers">Era <b>${esc(r.answers.title)}</b> — ${esc(r.answers.artist)}</div>`;
   inner += `</div>`;
   return `<div class="card">${inner}</div>`;
 }
 
 function partButtons() {
-  const labels = { title: "🎵 Título", artist: "🎤 Artista", decade: "📅 Década" };
-  return `<div class="part-btns">` + ["title", "artist", "decade"].map((p) =>
+  const labels = { title: "🎵 Título", artist: "🎤 Artista" };
+  return `<div class="part-btns">` + ["title", "artist"].map((p) =>
     `<button class="part-btn ${confirmParts[p] ? "on" : ""}" data-part="${p}">${labels[p]}: ${confirmParts[p] ? "ACERTÓ +1" : "no"}</button>`).join("") + `</div>`;
 }
 function wirePartButtons(onConfirm) {
@@ -742,14 +815,15 @@ function wirePartButtons(onConfirm) {
   if (c) c.onclick = onConfirm;
 }
 function resetConfirmIfNeeded(key) {
-  if (confirmKey !== key) { confirmKey = key; confirmParts = { title: false, artist: false, decade: false }; }
+  if (confirmKey !== key) { confirmKey = key; confirmParts = { title: false, artist: false }; }
 }
 
 function canBuzz(pv) {
   if (!pv || !pv.round || pv.phase !== "playing" || !pv.me) return false;
   const r = pv.round, me = pv.me;
   if (pv.mode === "solo") {
-    // Solo se puede apretar DENTRO de los 10 s de exposición y del minuto total.
+    if (pv.variant === "marathon") return false; // el maratón no tiene disco
+    // Solo se puede apretar DENTRO de los 10 s de exposición y de los 2 minutos.
     return r.stage === "open" && !soloExpired(r) && !soloGameUp(pv);
   }
   if (r.stage === "open") return me.status === "king" || me.status === "challenger";
@@ -770,44 +844,108 @@ function discHtml(pv) {
   return `<div class="disc-wrap"><button class="disc ${cls} ${spinning}" id="disc" ${enabled ? "" : "disabled"}><span class="label">${esc(me.name)}</span></button></div><p class="instr${expiredSolo ? "" : " hidden"}" id="disc-expired-note">⏰</p>`;
 }
 
-// Panel de opción múltiple del modo solo: llega solo a quien apretó el disco.
-// Muestra SOLO la(s) pregunta(s) de la categoría (Escucha: 3; Letra: título;
-// Foto: artista) — el servidor solo manda las opciones de esas partes.
-// Las elecciones viven en quizChoices (fuera del DOM) para sobrevivir al render.
+// Panel de opción múltiple del modo solo timed: llega solo a quien apretó
+// el disco. Muestra SOLO la(s) pregunta(s) de la categoría (Escucha: título
+// y artista; Letra: título; Foto: artista) — el servidor solo manda las
+// opciones de esas partes. Las elecciones viven en quizChoices (fuera del
+// DOM) para sobrevivir al render. El panel lleva id="quiz-panel": al
+// aparecer tras el buzz, la pantalla baja sola hasta él (nota 2).
 function quizPanelHtml(pv) {
-  if (!pv || pv.mode !== "solo" || !pv.round || !pv.round.options || pv.round.stage !== "answer" || !pv.me || pv.round.answererId !== pv.me.id) return "";
+  if (!pv || pv.mode !== "solo" || pv.variant === "marathon" || !pv.round || !pv.round.options || pv.round.stage !== "answer" || !pv.me || pv.round.answererId !== pv.me.id) return "";
   const key = "q" + pv.round.startedAt;
-  if (quizKey !== key) { quizKey = key; quizChoices = {}; }
-  const labels = { title: "🎵 Título", artist: "🎤 Artista", decade: "📅 Década" };
-  const parts = ["title", "artist", "decade"].filter((p) => Array.isArray(pv.round.options[p]));
-  let html = `<div class="card">`;
+  if (quizKey !== key) { quizKey = key; quizChoices = {}; quizError = ""; }
+  const labels = { title: "🎵 Título", artist: "🎤 Artista" };
+  const parts = ["title", "artist"].filter((p) => Array.isArray(pv.round.options[p]));
+  let html = `<div class="card" id="quiz-panel">`;
   for (const part of parts) {
     html += `<p class="quiz-label">${labels[part]}</p><div class="part-btns">` + pv.round.options[part].map((o) =>
       `<button class="part-btn opt ${quizChoices[part] === o ? "on" : ""}" data-part="${part}" data-opt="${esc(o)}">${esc(o)}</button>`).join("") + `</div>`;
   }
+  if (quizError) html += `<div class="announce">${esc(quizError)}</div>`;
   const ready = parts.length > 0 && parts.every((p) => quizChoices[p]);
-  html += `<button class="green" id="btn-quiz-confirm" ${ready ? "" : "disabled"}>Confirmar</button></div>`;
+  html += `<button class="green" id="btn-quiz-confirm" ${ready && !quizSending ? "" : "disabled"}>${quizSending ? "Enviando…" : "Confirmar"}</button></div>`;
   return html;
 }
 function wireQuiz(token) {
   app.querySelectorAll(".opt").forEach((b) => {
-    b.onclick = () => { quizChoices[b.dataset.part] = b.dataset.opt; render(); };
+    b.onclick = () => { quizChoices[b.dataset.part] = b.dataset.opt; quizError = ""; render(); };
   });
   const qc = document.getElementById("btn-quiz-confirm");
   if (qc) qc.onclick = async () => {
-    try { await api("/api/confirm", { code: session.code, token, choices: quizChoices }); fetchState(); }
-    catch (e) { alert(e.message); }
+    // Nota 3: el avance tras contestar no puede depender de un envío frágil
+    // que falle en silencio. Mientras envía, el botón se deshabilita (nada
+    // de doble envío); si el envío falla, el error se pinta EN EL PANEL,
+    // las elecciones se conservan y basta tocar Confirmar otra vez. (El
+    // servidor, cuando el confirm sí llega, cierra la ronda y abre la
+    // siguiente en la misma operación.)
+    if (quizSending) return;
+    quizSending = true;
+    quizError = "";
+    render();
+    try {
+      await api("/api/confirm", { code: session.code, token, choices: quizChoices });
+      quizSending = false;
+      fetchState();
+    } catch (e) {
+      quizSending = false;
+      quizError = "No se pudo enviar tu respuesta (" + errMsg(e) + "). Sigue marcada: toca Confirmar otra vez.";
+      render();
+    }
   };
 }
 
-// Pantalla final del modo solo: se acabó el minuto. Marcador del reto:
-// respuestas correctas X de Y intentadas (por pregunta) y puntos logrados.
+// ---------- Quiz Maratón (cliente) ----------
+// Sin disco ni pasos: la pregunta y sus 4 opciones están en pantalla desde
+// que la pregunta abre; tocar una opción ES la respuesta (una sola por
+// pregunta). El material (audio/letra/foto) lo pinta challengeHtml arriba.
+function marathonInfoHtml(pv) {
+  const m = pv.marathon || { lives: 3, questionNumber: 1 };
+  const hearts = "❤️".repeat(Math.max(0, m.lives)) + "🖤".repeat(Math.max(0, 3 - m.lives));
+  const pts = pv.me ? pv.me.points : 0;
+  return `<p class="center" id="m-info">${hearts} · ✅ <b>${pts}</b> aciertos · Pregunta ${m.questionNumber}</p>`;
+}
+function marathonPanelHtml(pv) {
+  if (!pv || pv.mode !== "solo" || pv.variant !== "marathon" || !pv.round || !pv.round.options || pv.round.stage !== "open" || !pv.me) return "";
+  const part = pv.round.ask;
+  const opts = (part && pv.round.options[part]) || [];
+  if (!opts.length) return "";
+  const label = part === "artist" ? "🎤 ¿Quién la canta?" : "🎵 ¿Cómo se llama la canción?";
+  let html = `<div class="card" id="m-panel"><p class="quiz-label">${label}</p><div class="part-btns">` +
+    opts.map((o) => `<button class="part-btn m-opt" data-opt="${esc(o)}" ${mSending ? "disabled" : ""}>${esc(o)}</button>`).join("") + `</div>`;
+  if (mError) html += `<div class="announce">${esc(mError)}</div>`;
+  html += `</div>`;
+  return html;
+}
+function wireMarathon(token) {
+  app.querySelectorAll(".m-opt").forEach((b) => {
+    b.onclick = async () => {
+      if (mSending) return;
+      mSending = true;
+      mError = "";
+      render();
+      try {
+        await api("/api/answer", { code: session.code, token, choice: b.dataset.opt, startedAt: state && state.round ? state.round.startedAt : undefined });
+        mSending = false;
+        fetchState();
+      } catch (e) {
+        mSending = false;
+        mError = "No se pudo enviar (" + errMsg(e) + "). Toca tu respuesta otra vez.";
+        render();
+      }
+    };
+  });
+}
+
+// Pantalla final del modo solo: en el timed se acabaron los 2 minutos; en
+// el maratón se acabaron las 3 vidas. Marcador: respuestas correctas X de Y
+// intentadas (por pregunta) y puntos logrados (en el maratón, los aciertos).
 function newRecordsHtml(st) {
   if (!st.newRecords || !st.newRecords.length) return "";
   let items = "";
   for (const r of st.newRecords) {
     if (r.type === "streak") items += `<p>🔥 ¡Nuevo récord de racha: <b>${r.value}</b> aciertos seguidos!</p>`;
     if (r.type === "game" && r.mostCorrect != null) items += `<p>🎯 ¡Nuevo récord de aciertos en una partida: <b>${r.mostCorrect}</b>!</p>`;
+    if (r.type === "marathonGame" && r.mostMarathon != null) items += `<p>🏃 ¡Nuevo récord de aciertos en un maratón: <b>${r.mostMarathon}</b>!</p>`;
   }
   return items ? `<div class="card center"><h2>🏆 ¡Implantaste un récord!</h2>${items}</div>` : "";
 }
@@ -821,7 +959,8 @@ function finishedSoloHtml(st) {
   } else {
     lines = res.map((m) => `<p class="instr">${esc(m.name)}: ✅ <b>${m.correct}</b> de <b>${m.attempted}</b> · ⭐ <b>${m.points}</b></p>`).join("");
   }
-  return `<div class="card center"><h2>⏰ ¡Tiempo!</h2>${lines}</div>` + newRecordsHtml(st);
+  const title = st.variant === "marathon" ? "🏃 ¡Fin del maratón!" : "⏰ ¡Tiempo!";
+  return `<div class="card center"><h2>${title}</h2>${lines}</div>` + newRecordsHtml(st);
 }
 
 // Marcador de batalla (mejor de 5) para pantalla principal y juez.
@@ -844,9 +983,15 @@ function renderPlayer() {
   } else if (pv.phase === "finished") {
     html += pv.mode === "solo" ? finishedSoloHtml(pv) : `<div class="card center"><h2>🏆 Ganó ${esc(pv.winner || "")}</h2></div>`;
     html += `<div class="card center"><button class="secondary" id="btn-leave">Salir</button></div>`;
+  } else if (pv.mode === "solo" && pv.variant === "marathon") {
+    // Quiz Maratón: sin reloj total y sin disco — la pregunta con su
+    // material y sus opciones, y las vidas siempre a la vista.
+    html += marathonInfoHtml(pv);
+    html += challengeHtml(pv.round, false);
+    html += marathonPanelHtml(pv);
   } else {
-    // Durante la partida, lo esencial y en grande: la cuenta del minuto (solo),
-    // el reto, el disco y los puntos propios.
+    // Durante la partida, lo esencial y en grande: la cuenta de los
+    // 2 minutos (solo timed), el reto, el disco y los puntos propios.
     if (pv.mode === "solo" && pv.solo && pv.solo.endsAt) html += `<div class="big-timer" id="big-timer">⏱️ ${fmtTime(Math.max(0, pv.solo.endsAt - Date.now()))}</div>`;
     if (pv.mode !== "solo") html += battleLineHtml(pv);
     html += challengeHtml(pv.round, false);
@@ -857,11 +1002,11 @@ function renderPlayer() {
   if (pv.round && pv.round.confirmAnswers && pv.round.stage === "answer") {
     resetConfirmIfNeeded("cf" + pv.round.category + JSON.stringify(pv.duel.duelPoints) + pv.round.answererId);
     const a = pv.round.confirmAnswers;
-    html += `<div class="card"><h2>Confirma la respuesta de ${esc(pv.round.answererName || "")}</h2>`;
+    html += `<div class="card" id="confirm-panel"><h2>Confirma la respuesta de ${esc(pv.round.answererName || "")}</h2>`;
     if (!answersRevealed || revealKey !== confirmKey) {
       html += `<button class="purple" id="btn-reveal">Ver la respuesta correcta</button>`;
     } else {
-      html += `<div class="answers">Es <b>${esc(a.title)}</b> — ${esc(a.artist)} (${esc(a.decade)})</div>
+      html += `<div class="answers">Es <b>${esc(a.title)}</b> — ${esc(a.artist)}</div>
         <p>Marca lo que SÍ acertó de viva voz:</p>${partButtons()}
         <button class="green" id="btn-confirm">Listo → cerrar canción</button>`;
     }
@@ -875,6 +1020,7 @@ function renderPlayer() {
   const disc = document.getElementById("disc");
   if (disc) disc.onclick = async () => { try { await api("/api/buzz", { code: session.code, token: session.token }); fetchState(); } catch (e) { alert(e.message); } };
   wireQuiz(session.token);
+  wireMarathon(session.token);
   wireAudioButtons();
   const rev = document.getElementById("btn-reveal");
   if (rev) rev.onclick = () => { answersRevealed = true; revealKey = confirmKey; render(); };
@@ -901,7 +1047,7 @@ function renderJudge() {
       if (revealKey !== key && r.stage !== "answer") { /* se mantiene oculto hasta revelar */ }
       html += `<div class="card"><h2>Respuestas correctas</h2>`;
       if (!answersRevealed || revealKey !== key) html += `<button class="purple" id="btn-reveal">Revelar respuestas</button>`;
-      else html += `<div class="answers"><b>${esc(r.answers.title)}</b><br>${esc(r.answers.artist)}<br>${esc(r.answers.decade)}</div>`;
+      else html += `<div class="answers"><b>${esc(r.answers.title)}</b><br>${esc(r.answers.artist)}</div>`;
       html += `</div>`;
       const rev = () => { const b = document.getElementById("btn-reveal"); if (b) b.onclick = () => { answersRevealed = true; revealKey = key; render(); }; };
       setTimeout(rev, 0);
@@ -946,7 +1092,7 @@ function renderHost() {
       <button id="btn-mode-nojudge" class="${st.mode === "nojudge" ? "" : "secondary"}">Jugar sin juez (entre dos)</button>
       <button id="btn-mode-solo" class="${st.mode === "solo" ? "" : "secondary"}">Individual ⏱️ (reto de tiempo)</button>
       ${st.mode === "nojudge" ? `<p>Entre dos no hay robo: lo que no sepas se pierde. Y si aprietas y no aciertas nada, <b>pierdes 1 punto</b>.</p>` : ""}
-      ${st.mode === "solo" ? `<p>Individual: tienes <b>1 minuto</b> en total. Cada reto (audio, letra o foto) se ve/escucha <b>solo 10 segundos</b>; aprieta el disco a tiempo y responde la opción múltiple (Escucha pregunta 3 cosas; Letra, solo el título; Foto, solo el artista). Gana quien haga más respuestas correctas en el minuto.</p>` : ""}
+      ${st.mode === "solo" ? `<p>Individual: la partida contra el reloj dura <b>2 minutos</b> en total (también está el 🏃 Maratón, sin reloj y con 3 vidas, que se elige desde el camino rápido «Jugar solo»). Cada reto (audio, letra o foto) se ve/escucha <b>solo 10 segundos</b>; aprieta el disco a tiempo y responde la opción múltiple (Escucha pregunta título y artista; Letra, solo el título; Foto, solo el artista). Gana quien haga más respuestas correctas en los 2 minutos.</p>` : ""}
     </div>
     <div class="card center"><h2>Invita con el link</h2><p class="share-link">${esc(shareLink())}</p><button id="btn-share">📲 Compartir sala</button><button class="secondary" id="btn-share-wa">💬 WhatsApp</button></div>`;
     if (!session.playerToken) {
@@ -961,8 +1107,15 @@ function renderHost() {
   } else if (st.phase === "finished") {
     html += st.mode === "solo" ? finishedSoloHtml(st) : `<div class="card center"><h2>🏆 ¡${esc(st.winner || "")} es el Music King!</h2></div>`;
     html += `<div class="card center"><button class="green" id="btn-again">${st.mode === "solo" ? "🔁 Volver a intentarlo" : "🔁 Otra partida"}</button><button class="secondary" id="btn-leave">Salir</button></div>`;
+  } else if (st.mode === "solo" && st.variant === "marathon") {
+    // Quiz Maratón en la pantalla principal: el material suena/se ve aquí y
+    // las opciones llegan por la vista de jugador (sin disco).
+    if (st.playerView && st.playerView.me) html += marathonInfoHtml(st.playerView);
+    html += challengeHtml(st.round, true);
+    if (st.playerView) html += marathonPanelHtml(st.playerView);
   } else if (st.mode === "solo") {
-    // El elemento central del modo: la cuenta regresiva del minuto, en grande.
+    // El elemento central del modo timed: la cuenta regresiva de los
+    // 2 minutos, en grande.
     if (st.solo && st.solo.endsAt) html += `<div class="big-timer" id="big-timer">⏱️ ${fmtTime(Math.max(0, st.solo.endsAt - Date.now()))}</div>`;
     html += challengeHtml(st.round, true);
     // Disco y opción múltiple del anfitrión-jugador (juega desde esta pantalla)
@@ -1008,7 +1161,7 @@ function renderHost() {
   if (mn) mn.onclick = async () => { await api("/api/setMode", { code: session.code, hostToken: session.token, mode: "nojudge" }); fetchState(); };
   const ms = document.getElementById("btn-mode-solo");
   if (ms) ms.onclick = async () => { await api("/api/setMode", { code: session.code, hostToken: session.token, mode: "solo" }); fetchState(); };
-  if (session.playerToken) wireQuiz(session.playerToken);
+  if (session.playerToken) { wireQuiz(session.playerToken); wireMarathon(session.playerToken); }
   const hj = document.getElementById("btn-hostjoin");
   if (hj) hj.onclick = async () => {
     const name = document.getElementById("host-name").value.trim();
@@ -1052,7 +1205,7 @@ function playEntrance() {
 // giro, el scroll no se mueve y los botones nunca desaparecen bajo el dedo.
 function tickUpdate() {
   if (!session || !state) return;
-  // Cuenta regresiva del minuto (modo solo; anfitrión y jugador).
+  // Cuenta regresiva de los 2 minutos (modo solo timed; anfitrión y jugador).
   const bt = document.getElementById("big-timer");
   if (bt && state.solo && state.solo.endsAt) bt.textContent = "⏱️ " + fmtTime(Math.max(0, state.solo.endsAt - Date.now()));
   const r = state.round;
@@ -1100,6 +1253,30 @@ function tickUpdate() {
   }
 }
 
+// ---------- auto-scroll a la zona de respuesta (nota 2) ----------
+// Al picar el disco y aparecer el quiz (o la pregunta del maratón, o el
+// panel de confirmación del rival), la pantalla baja SOLA y suave hasta
+// las preguntas: Luis tenía que bajar con el mouse. Se dispara una sola
+// vez por zona y ronda/pregunta (la clave es el startedAt): los rebuilds
+// de la misma ronda no vuelven a mover el scroll.
+let scrollKeys = {};
+function scrollToAnswerZones() {
+  if (!state || !state.round) return;
+  const zones = [
+    ["quiz-panel", "q" + state.round.startedAt],
+    ["m-panel", "m" + state.round.startedAt],
+    ["confirm-panel", "c" + state.round.startedAt + "|" + (state.round.answererId || "")],
+  ];
+  for (const [id, key] of zones) {
+    const el = document.getElementById(id);
+    if (!el) { scrollKeys[id] = ""; continue; }
+    if (scrollKeys[id] !== key) {
+      scrollKeys[id] = key;
+      try { el.scrollIntoView({ behavior: "smooth", block: "start" }); } catch { /* sin scroll disponible */ }
+    }
+  }
+}
+
 function render() {
   // Misma firma = misma pantalla: jamás se reconstruye; solo tickUpdate().
   if (lastFullSig !== "" && fullSig() === lastFullSig) { tickUpdate(); return; }
@@ -1110,6 +1287,7 @@ function render() {
   // Animación de entrada: solo cuando la PANTALLA cambia (navegación), no en
   // cada tick del polling ni en cambios menores de UI dentro de la pantalla.
   if (lastScreenSig !== prevScreen) playEntrance();
+  scrollToAnswerZones();
 }
 
 function renderNow() {
