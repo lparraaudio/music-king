@@ -46,6 +46,14 @@ export const PARTS = ["title", "artist"];
 export const SOLO_EXPOSURE_MS = 10000; // el reto de 10 s lo aplica el cliente
 export const SOLO_GAME_MS = 120000; // la partida individual (timed) dura 2 minutos en total
 export const MARATHON_LIVES = 3; // vidas del Quiz Maratón
+// Versión del servidor (handshake anti-caché): se expone en CADA estado
+// (publicState) y en el salón de récords (/api/records). El cliente la
+// compara con su CLIENT_VERSION: si difieren, el teléfono trae un cliente
+// viejo en caché (el patrón de fallos de Luis del 2026-12-17: audio, salón
+// y atorón eran de un cliente que nunca recibió las correcciones) y la app
+// se recarga sola UNA vez a la URL con ?v= nuevo. DEBE coincidir con el
+// CLIENT_VERSION de public/app.js y con los ?v= de public/index.html.
+export const SERVER_VERSION = "v20261217-5";
 
 // Preguntas del quiz del modo solo (timed) según la categoría del reto:
 // Escucha pregunta título y artista; Foto solo el artista; Letra solo el título.
@@ -461,6 +469,7 @@ export function publicState(room, role, requester) {
     }));
   const state = {
     code: room.code,
+    serverVersion: SERVER_VERSION, // handshake anti-caché (ver la constante)
     phase: room.phase,
     mode: room.mode,
     variant: room.variant || "timed",

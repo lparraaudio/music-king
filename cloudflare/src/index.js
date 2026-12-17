@@ -30,6 +30,7 @@ import {
   makeToken,
   newRoom,
   publicState,
+  SERVER_VERSION,
   soloTimeUp,
 } from "./game.js";
 
@@ -273,7 +274,9 @@ export class RecordsHall {
   async handle(request) {
     const url = new URL(request.url);
     if (url.pathname === "/get" && request.method === "GET") {
-      return json(200, this.records);
+      // serverVersion: el inicio (sin sesión, sin polling) también hace el
+      // handshake anti-caché comparando contra su CLIENT_VERSION.
+      return json(200, { ...this.records, serverVersion: SERVER_VERSION });
     }
     if (url.pathname === "/report" && request.method === "POST") {
       const { events } = await request.json();
