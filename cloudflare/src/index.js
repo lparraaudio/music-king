@@ -23,6 +23,8 @@
 import {
   actions,
   authPlayer,
+  expireSoloAnswerIfNeeded,
+  expireSoloOpenRoundIfNeeded,
   finalizeSoloIfTimeUp,
   isHost,
   isJudge,
@@ -112,6 +114,17 @@ export class MusicKingRoom {
       // abierto, la partida se finaliza AQUÍ, en la lectura, sin esperar a
       // que el cliente llame nada: sus récords se escriben igual.
       if (finalizeSoloIfTimeUp(this.room)) {
+        await this.persist();
+        await this.flushOutbox();
+        await this.scheduleAlarm();
+      }
+      // v20261217-6: la muerte de la ronda tampoco depende del cliente.
+      // Una ronda «open» que pasó sus 10 s sin buzz se cierra AQUÍ (la
+      // cerraba el cliente anfitrión con closeSong: si su cliente estaba
+      // viejo o roto, la ronda vivía para siempre), y un quiz «answer»
+      // abandonado más allá de su gracia se califica como todo mal. El
+      // estado que se sirve YA trae la ronda siguiente.
+      if (expireSoloAnswerIfNeeded(this.room) || expireSoloOpenRoundIfNeeded(this.room)) {
         await this.persist();
         await this.flushOutbox();
         await this.scheduleAlarm();
