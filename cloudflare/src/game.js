@@ -4,14 +4,18 @@
 // estas funciones operan sobre el objeto `room` en memoria de ese objeto.
 //
 // Modos: "judge" (con juez), "nojudge" (entre dos, sin robo, -1 si aprietas y no
-// aciertas nada) y "solo" (individual, con dos variantes: "timed" — la partida
-// dura 120 s en total; los retos salen uno tras otro con exposición máx. de
-// 10 s y opción múltiple calificada por el servidor; al llegar a cero la
-// partida termina — si hay un quiz abierto se puede terminar de responder y
-// cuenta —; ya NO hay meta de 20 en esta variante — y "marathon" — Quiz
-// Maratón: quiz puro sin reloj total ni disco; cada pregunta trae su material
-// y sus 4 opciones de inmediato, una sola respuesta por pregunta, 3 vidas:
-// cada error o timeout de 10 s cuesta una, a la tercera se acaba).
+// aciertas nada), "solo" (individual: la partida dura 120 s en total; los retos
+// salen uno tras otro con exposición máx. de 10 s y opción múltiple calificada
+// por el servidor; al llegar a cero la partida termina — si hay un quiz abierto
+// se puede terminar de responder y cuenta —; ya NO hay meta de 20 en este modo)
+// y "race" (🏃 Maratón GRUPAL, v20261217-10: carrera con tablero de 30 casillas
+// y dado digital — el Quiz Maratón individual desapareció por orden de Luis:
+// «Quita esa opción en individual. Mete el Maratón en grupal». En el Maratón
+// grupal los turnos rotan en orden de entrada; en su turno el jugador tira el
+// dado (1–6, lo genera el servidor) y responde UNA pregunta suelta formato
+// quiz (4 opciones, 10 s, califica la máquina); si acierta, su ficha avanza
+// exactamente las casillas del dado; si falla o se le acaba el tiempo, se
+// queda. Sin vidas ni juez: el primero en llegar o pasar la casilla 30 gana).
 //
 // Batalla (modos de duelo): serie al mejor de 5 canciones — gana quien gane 3
 // canciones; cada canción la gana quien sume más partes (con robos incluidos);
@@ -45,7 +49,8 @@ export const BATTLE_WINS_NEEDED = 3;
 export const PARTS = ["title", "artist"];
 export const SOLO_EXPOSURE_MS = 10000; // el reto de 10 s lo aplica el cliente
 export const SOLO_GAME_MS = 120000; // la partida individual (timed) dura 2 minutos en total
-export const MARATHON_LIVES = 3; // vidas del Quiz Maratón
+export const RACE_GOAL = 30; // casillas del tablero del Maratón grupal: llegar o pasar la 30 gana
+export const RACE_QUESTION_MS = SOLO_EXPOSURE_MS; // cada pregunta del Maratón grupal vive 10 s
 // Versión del servidor (handshake anti-caché): se expone en CADA estado
 // (publicState) y en el salón de récords (/api/records). El cliente la
 // compara con su CLIENT_VERSION: si difieren, el teléfono trae un cliente
@@ -53,7 +58,7 @@ export const MARATHON_LIVES = 3; // vidas del Quiz Maratón
 // y atorón eran de un cliente que nunca recibió las correcciones) y la app
 // se recarga sola UNA vez a la URL con ?v= nuevo. DEBE coincidir con el
 // CLIENT_VERSION de public/app.js y con los ?v= de public/index.html.
-export const SERVER_VERSION = "v20261217-8";
+export const SERVER_VERSION = "v20261217-11";
 
 // Preguntas del quiz del modo solo (timed) según la categoría del reto:
 // Escucha pregunta título y artista; Foto solo el artista; Letra solo el título.
@@ -119,14 +124,14 @@ export function newRoom(code, judgeCode, hostToken) {
     judgeToken: null,
     players: [], // {id, name, token, points}
     phase: "lobby", // lobby | playing | finished
-    mode: "judge", // judge | nojudge | solo
-    variant: "timed", // solo: "timed" (2 minutos) | "marathon" (Quiz Maratón, 3 vidas)
+    mode: "judge", // judge | nojudge | solo | race (🏃 Maratón grupal)
+    variant: "timed", // el Individual ya es solo "timed" (el Quiz Maratón individual se quitó en la v10)
     kingId: null,
     challengerId: null,
     queue: [], // ids en la banca, en orden
     duel: null, // {songIndex, songsWon:{id:n}, tiebreak, duelPoints:{id:pts}}
     solo: null, // {songIndex} en modo solo timed
-    marathon: null, // {questionIndex, lives} en el Quiz Maratón
+    race: null, // {turnOrder:[ids], turnIndex, positions:{id:n}, stage:"dice"|"question", dice, questionIndex} en el Maratón grupal
     soloDurationMs: null, // duración total de la partida solo timed (def. SOLO_GAME_MS)
     soloStats: {}, // id -> {name, streak, correctTotal, attempted} en modo solo
     startedAt: null, // cuándo empezó la partida (¡A jugar!)
@@ -184,7 +189,7 @@ function pickSong(room, opts = {}) {
   // de esa canción ES el título repetido y la máscara lo cubre entero. Si
   // el idioma que toca ya no tiene líneas servibles libres (catálogo casi
   // agotado dentro de la partida), se sortea normal de ese idioma y
-  // startRound/startQuestion degradan la categoría a «escucha»: jamás una
+  // startRound/startRaceQuestion degradan la categoría a «escucha»: jamás una
   // letra tapada, y ni el balance 50/50 ni la no-repetición se rompen.
   if (opts.needLyric) {
     const servableCandidates = candidates.filter((s) => !s.noLyric && servableLyric(lyricOf(s)));
@@ -244,10 +249,7 @@ function finishPhase(room) {
   room.phase = "finished";
   room.finishedAt = Date.now();
   room.elapsedMs = room.startedAt ? room.finishedAt - room.startedAt : null;
-  if (room.mode === "solo") {
-    if (room.variant === "marathon") reportMarathonGame(room);
-    else reportSoloGame(room);
-  }
+  if (room.mode === "solo") reportSoloGame(room);
 }
 
 function endBattle(room, winnerId) {
@@ -304,11 +306,9 @@ function soloStatsFor(room, p) {
 }
 
 // ¿Ya se acabaron los 2 minutos de la partida individual (timed)?
-// El Maratón NO tiene reloj total: jamás «expira» por tiempo.
 export function soloTimeUp(room) {
   return (
     room.mode === "solo" &&
-    room.variant !== "marathon" &&
     room.phase === "playing" &&
     Boolean(room.startedAt) &&
     Date.now() - room.startedAt >= (room.soloDurationMs || SOLO_GAME_MS)
@@ -347,7 +347,7 @@ export const SOLO_ANSWER_GRACE_MS = 30000; // el mismo plazo que la gracia de la
 // Ronda «open» cuyo plazo de 10 s venció sin buzz: canción muerta, con la
 // MISMA semántica que el closeSong del cliente (rompe la racha y avanza).
 export function expireSoloOpenRoundIfNeeded(room) {
-  if (!room || room.mode !== "solo" || room.variant === "marathon" || room.phase !== "playing" || !room.round) return false;
+  if (!room || room.mode !== "solo" || room.phase !== "playing" || !room.round) return false;
   if (room.round.stage !== "open") return false;
   if (soloTimeUp(room)) return false; // el fin del tiempo lo cierra finalizeSoloIfTimeUp, no esto
   if (Date.now() - room.round.startedAt < SOLO_EXPOSURE_MS) return false;
@@ -364,7 +364,7 @@ export function expireSoloOpenRoundIfNeeded(room) {
 // y la partida sigue. Sin esto, la ronda no tenía NINGUNA salida hasta
 // que se acababan los 2 minutos y vencía la gracia de la alarma.
 export function expireSoloAnswerIfNeeded(room) {
-  if (!room || room.mode !== "solo" || room.variant === "marathon" || room.phase !== "playing" || !room.round) return false;
+  if (!room || room.mode !== "solo" || room.phase !== "playing" || !room.round) return false;
   const r = room.round;
   if (r.stage !== "answer") return false;
   const since = r.answeredAt || r.startedAt;
@@ -403,19 +403,6 @@ function reportSoloGame(room) {
     // Récord vigente: más respuestas correctas en una partida (la de 2 minutos).
     // El antiguo récord de "menor tiempo a 20" ya no se reporta ni se usa.
     room.outbox.push({ type: "game", name: p.name, correctTotal: st.correctTotal });
-  }
-}
-
-// Cierre de un Quiz Maratón (se acabaron las 3 vidas): la racha compite en el
-// MISMO récord global de racha que el timed; los aciertos van a su PROPIO
-// récord del salón («más aciertos en un maratón»), separado del de la
-// partida de 2 minutos.
-function reportMarathonGame(room) {
-  for (const p of room.players) {
-    const st = room.soloStats[p.id];
-    if (!st) continue;
-    if (st.streak > 0) room.outbox.push({ type: "streak", name: p.name, value: st.streak });
-    room.outbox.push({ type: "marathonGame", name: p.name, correctTotal: st.correctTotal });
   }
 }
 
@@ -520,6 +507,7 @@ function buildOptions(song, parts) {
 function playerStatus(room, p) {
   if (room.phase === "lobby") return "lobby";
   if (room.mode === "solo") return "solo";
+  if (room.mode === "race") return "race";
   if (p.id === room.kingId) return "king";
   if (p.id === room.challengerId) return "challenger";
   return "bench";
@@ -594,10 +582,26 @@ export function publicState(room, role, requester) {
           endsAt: room.startedAt ? room.startedAt + (room.soloDurationMs || SOLO_GAME_MS) : null,
         }
       : null,
-    marathon: room.marathon
+    // Maratón grupal (carrera): el tablero corre por posiciones, no por
+    // puntos. turnOrder va en orden de entrada (el orden de los turnos);
+    // positions trae a cada jugador con su casilla, en ese mismo orden,
+    // para pintar el tablero completo (pantalla principal) y la tira
+    // compacta (teléfonos). Se expone también con la partida terminada:
+    // son las posiciones finales de la pantalla de cierre.
+    race: room.race
       ? {
-          questionNumber: room.marathon.questionIndex + 1,
-          lives: room.marathon.lives,
+          goal: RACE_GOAL,
+          stage: room.race.stage,
+          dice: room.race.dice,
+          turnId: room.race.turnOrder[room.race.turnIndex] || null,
+          turnName: (getPlayer(room, room.race.turnOrder[room.race.turnIndex]) || {}).name || null,
+          questionNumber: room.race.questionIndex + 1,
+          positions: room.race.turnOrder
+            .map((id) => {
+              const p = getPlayer(room, id);
+              return p ? { id: p.id, name: p.name, position: room.race.positions[id] || 0 } : null;
+            })
+            .filter(Boolean),
         }
       : null,
     // Al terminar una partida solo, el cliente guarda los ids jugados para
@@ -634,8 +638,9 @@ export function publicState(room, role, requester) {
     // El audio solo lo reproduce la pantalla principal (anfitrión).
     if (role === "host") r.previewUrl = song.previewUrl;
     // Respuestas: SOLO al juez (modo con juez). Sin año ni década: el juego
-    // ya no los pregunta ni los muestra en ninguna parte (nota 1).
-    if (role === "judge") {
+    // ya no los pregunta ni los muestra en ninguna parte (nota 1). En la
+    // carrera NO hay juez: ni siquiera el rol juez recibe respuestas.
+    if (role === "judge" && room.mode !== "race") {
       r.answers = { title: song.title, artist: song.artist };
     }
     // Modo sin juez: tras el buzz, el OTRO duelista (confirmador) recibe las respuestas.
@@ -652,16 +657,18 @@ export function publicState(room, role, requester) {
     }
     // Modo solo timed: quien apretó el disco recibe las opciones (solo
     // textos, sin ninguna marca de cuál es la correcta); el servidor
-    // califica al confirmar. Quiz Maratón: NO hay disco — la pregunta y sus
-    // opciones van de inmediato a quien juega, con la parte preguntada (ask).
+    // califica al confirmar. Maratón grupal (carrera): la pregunta y sus
+    // opciones van SOLO a quien tiene el turno; los demás ven el material
+    // y «respondiendo…», sin respuestas.
     if (room.mode === "solo" && role === "player" && requester && room.round.options) {
-      if (room.variant === "marathon") {
-        if (room.round.stage === "open" && requester.id === room.round.answererId) {
-          r.options = room.round.options;
-          r.ask = room.round.askPart || null;
-        }
-      } else if (room.round.stage === "answer" && requester.id === room.round.answererId) {
+      if (room.round.stage === "answer" && requester.id === room.round.answererId) {
         r.options = room.round.options;
+      }
+    }
+    if (room.mode === "race" && role === "player" && requester && room.round.options) {
+      if (room.round.stage === "open" && requester.id === room.round.answererId) {
+        r.options = room.round.options;
+        r.ask = room.round.askPart || null;
       }
     }
     // Al cerrar la canción se revelan las respuestas a todos.
@@ -764,29 +771,35 @@ function confirmSolo(room, body) {
   return { confirmed: true, scored, penalty: scored === 0, results, options };
 }
 
-// ---------- Quiz Maratón (nota 8, con su corrección) ----------
-// Quiz PURO, sin estructura de ronda de canción: no hay disco ni buzz.
-// Cada pregunta es una unidad suelta: su material (audio/letra/foto) y sus
-// 4 opciones van en pantalla DESDE que la pregunta abre (stage "open") y el
-// jugador solo toca una respuesta. Una pregunta = UNA parte (Escucha: el
-// título o el artista; Letra: el título; Foto: el artista). Acierto = +1
-// (y racha); error o timeout de 10 s = −1 vida; el salto técnico de audio
-// no cuesta vida ni racha. A la tercera vida perdida, el maratón termina.
-function startQuestion(room) {
-  const idx = room.marathon.questionIndex;
+// ---------- Maratón grupal (carrera con tablero y dado, v20261217-10) ----------
+// El turno rota en orden de entrada (race.turnOrder). En su turno el
+// jugador tira el dado (acción rollDice: el número 1–6 lo genera el
+// SERVIDOR con randomInt) y enseguida le cae UNA pregunta suelta formato
+// quiz — la misma unidad del viejo maratón individual: Escucha pregunta
+// el título O el artista; Letra, el título; Foto, el artista; 4 opciones
+// generadas frescas; 10 s; califica la máquina (acción answer). Si
+// acierta, su ficha avanza EXACTAMENTE las casillas del dado; si falla o
+// se le acaba el tiempo, se queda donde estaba. Sin vidas: la carrera
+// reemplaza a las vidas. El primero en llegar o pasar la casilla
+// RACE_GOAL (30) gana y la partida termina.
+
+// Abre la pregunta del turno en curso (tras la tirada del dado).
+function startRaceQuestion(room) {
+  const race = room.race;
+  const idx = race.questionIndex;
   let category = CATEGORIES[idx % CATEGORIES.length];
   const song = pickSong(room, { needLyric: category === "letra" });
   // Última defensa (v7): pool de letra agotado -> la pregunta sale de escucha.
   if (category === "letra" && (song.noLyric || !servableLyric(lyricOf(song)))) category = "escucha";
   const part = category === "letra" ? "title" : category === "foto" ? "artist" : randomInt(2) === 0 ? "title" : "artist";
   const built = buildOptions(song, [part]);
-  const player = room.players[0];
+  const turnPlayer = getPlayer(room, race.turnOrder[race.turnIndex]);
   room.round = {
     songId: song.id,
     category,
-    stage: "open", // en el maratón "open" = pregunta viva esperando respuesta
-    answererId: player ? player.id : null,
-    answererRole: "marathon",
+    stage: "open", // en la carrera "open" = pregunta viva esperando respuesta
+    answererId: turnPlayer ? turnPlayer.id : null,
+    answererRole: "race",
     firstBuzzerId: null,
     awarded: { title: null, artist: null },
     startedAt: Date.now(), // el cliente calcula con esto los 10 s por pregunta
@@ -795,26 +808,31 @@ function startQuestion(room) {
     quizParts: [part],
     askPart: part,
   };
-  room.announcement = "";
 }
 
-function loseMarathonLife(room, p, why) {
-  const st = soloStatsFor(room, p);
-  breakStreak(room, p); // un error (o el timeout) rompe la racha: se ofrece como candidata
-  room.marathon.lives -= 1;
-  const lives = room.marathon.lives;
-  if (lives <= 0) {
-    finishPhase(room);
-    room.announcement = why === "timeout" ? "⏰ Se acabó el tiempo. ¡Fin del maratón!" : "💔 ¡Fin del maratón!";
-    return { finished: true, lives: 0 };
-  }
-  room.marathon.questionIndex++;
-  startQuestion(room);
-  room.announcement =
-    why === "timeout"
-      ? `⏰ No respondiste a tiempo. Te quedan ${lives} vida${lives === 1 ? "" : "s"}.`
-      : `💔 ¡${p.name} falló! Te quedan ${lives} vida${lives === 1 ? "" : "s"}.`;
-  return { finished: false, lives };
+// Cierra el turno en curso y pasa el dado al siguiente en el orden.
+function nextRaceTurn(room) {
+  room.round = null;
+  room.race.dice = null;
+  room.race.stage = "dice";
+  room.race.turnIndex = (room.race.turnIndex + 1) % room.race.turnOrder.length;
+}
+
+// La pregunta viva cuyo plazo de 10 s venció sin respuesta muere EN EL
+// SERVIDOR al leer el estado (la misma doctrina de la v6: la muerte de la
+// ronda no depende del cliente): quien tenía el turno se queda en su
+// casilla y el dado pasa al siguiente. El cliente del jugador también
+// reporta el timeout por la acción answer; si el servidor ya avanzó, ese
+// reporte llega viejo y se ignora (startedAt ya no coincide).
+export function expireRaceQuestionIfNeeded(room) {
+  if (!room || room.mode !== "race" || room.phase !== "playing" || !room.race || !room.round) return false;
+  if (room.race.stage !== "question" || room.round.stage !== "open") return false;
+  if (Date.now() - room.round.startedAt < RACE_QUESTION_MS) return false;
+  const turnPlayer = getPlayer(room, room.round.answererId);
+  const pos = turnPlayer ? room.race.positions[turnPlayer.id] || 0 : 0;
+  nextRaceTurn(room);
+  if (turnPlayer) room.announcement = `⏰ ${turnPlayer.name} no respondió a tiempo: se queda en la casilla ${pos}.`;
+  return true;
 }
 
 // Ids de canciones a excluir al arrancar una partida solo (nota 9): los de
@@ -860,7 +878,7 @@ export const actions = {
 
   setMode(room, body) {
     if (!isHost(room, body.hostToken)) throw err("No autorizado");
-    if (body.mode !== "judge" && body.mode !== "nojudge" && body.mode !== "solo") throw err("Modo inválido");
+    if (body.mode !== "judge" && body.mode !== "nojudge" && body.mode !== "solo" && body.mode !== "race") throw err("Modo inválido");
     room.mode = body.mode;
     return { mode: room.mode };
   },
@@ -881,7 +899,7 @@ export const actions = {
     room.queue = [];
     room.duel = null;
     room.solo = null;
-    room.marathon = null;
+    room.race = null;
     room.soloStats = {};
     room.startedAt = null;
     room.finishedAt = null;
@@ -902,13 +920,6 @@ export const actions = {
       room.startedAt = Date.now();
       for (const p of room.players) soloStatsFor(room, p);
       room.phase = "playing";
-      if (room.variant === "marathon") {
-        // «Volver a intentarlo» del maratón: otro maratón, 3 vidas nuevas.
-        room.marathon = { questionIndex: 0, lives: MARATHON_LIVES };
-        room.solo = null;
-        startQuestion(room);
-        return { restarted: true, phase: room.phase };
-      }
       // durationMs solo lo inyectan las pruebas, igual que en start; si no
       // viene, se conserva la duración de la partida que terminó (120 s real).
       const d = Number(body.durationMs);
@@ -929,10 +940,11 @@ export const actions = {
     if (room.mode === "solo") {
       if (room.players.length < 1) throw err("Se necesita al menos 1 jugador");
       room.startedAt = Date.now();
-      // Variante del Individual: "timed" (2 minutos) o "marathon" (Quiz
-      // Maratón). La elige la previa con sus dos botones grandes; el lobby
-      // del anfitrión arranca siempre el timed.
-      room.variant = body.variant === "marathon" ? "marathon" : "timed";
+      // El Individual es SOLO la partida de 2 minutos (el Quiz Maratón
+      // individual se quitó en la v10: el Maratón ahora es la carrera
+      // grupal). Un cliente viejo que aún mande variant "marathon" recibe
+      // la partida timed, sin romperse.
+      room.variant = "timed";
       // Nota 9: el cliente puede pasar los ids de su partida inmediata
       // anterior para no repetirlos en esta.
       room.seedExclude = sanitizeExcludeIds(body.excludeIds);
@@ -940,13 +952,6 @@ export const actions = {
       room.soloStats = {};
       for (const p of room.players) soloStatsFor(room, p);
       room.phase = "playing";
-      if (room.variant === "marathon") {
-        room.marathon = { questionIndex: 0, lives: MARATHON_LIVES };
-        room.solo = null;
-        room.soloDurationMs = null;
-        startQuestion(room);
-        return { started: true };
-      }
       // Duración total de la partida: 120 s. durationMs solo lo inyectan las
       // pruebas (1 s..120 s) para simular la expiración sin esperar 2 minutos;
       // el cliente de producción nunca lo manda y manda el valor real.
@@ -954,6 +959,25 @@ export const actions = {
       room.soloDurationMs = Number.isFinite(d) && d >= 1000 && d <= SOLO_GAME_MS ? Math.floor(d) : SOLO_GAME_MS;
       room.solo = { songIndex: 0 };
       startRound(room);
+      return { started: true };
+    }
+    if (room.mode === "race") {
+      // 🏃 Maratón grupal: carrera con tablero y dado. Mínimo 2 jugadores,
+      // sin tope. Los turnos rotan en ORDEN DE ENTRADA (el orden de la
+      // lista de jugadores) y todas las fichas salen de la casilla 0.
+      if (room.players.length < 2) throw err("Se necesitan al menos 2 jugadores");
+      room.startedAt = Date.now();
+      room.usedSongIds = [];
+      room.race = {
+        turnOrder: room.players.map((p) => p.id),
+        turnIndex: 0,
+        positions: Object.fromEntries(room.players.map((p) => [p.id, 0])),
+        stage: "dice", // dice (esperando la tirada) | question (pregunta viva)
+        dice: null,
+        questionIndex: 0,
+      };
+      room.phase = "playing";
+      room.announcement = "";
       return { started: true };
     }
     if (room.players.length < 2) throw err("Se necesitan al menos 2 jugadores");
@@ -977,8 +1001,8 @@ export const actions = {
     if (!p) throw err("No autorizado");
     if (room.phase !== "playing" || !room.round) throw err("No hay canción en curso");
     const r = room.round;
+    if (room.mode === "race") throw err("En el maratón no hay disco: tira el dado y responde la pregunta");
     if (room.mode === "solo") {
-      if (room.variant === "marathon") throw err("En el maratón no hay disco: toca una respuesta");
       if (soloTimeUp(room)) {
         // Se acabaron los 2 minutos y no había quiz abierto: la partida termina aquí.
         finishPhase(room);
@@ -1119,61 +1143,99 @@ export const actions = {
     return { continued: true };
   },
 
-  // Quiz Maratón: respuesta DIRECTA a la pregunta viva (sin disco ni buzz).
-  // body.choice = el texto tocado; body.timeout = true si se acabaron los
-  // 10 s sin responder (cuesta una vida, como una canción muerta);
-  // body.techSkip = true si el audio no se oye (salto técnico: no cuesta
-  // vida ni rompe la racha). body.startedAt identifica la pregunta: si ya
-  // no es la viva (doble toque, panel viejo), la llamada se ignora.
+  // 🎲 Dado digital del Maratón grupal: lo tira SOLO quien tiene el
+  // turno y SOLO en la etapa de dado. El número (1–6) lo genera el
+  // SERVIDOR (randomInt, Web Crypto) — ningún cliente lo elige ni lo
+  // puede amañar — y enseguida cae la pregunta del turno.
+  rollDice(room, body) {
+    const p = authPlayer(room, body.token);
+    if (!p) throw err("No autorizado");
+    if (room.mode !== "race") throw err("Esta sala no es un maratón");
+    if (room.phase !== "playing" || !room.race) throw err("La carrera no está en curso");
+    if (room.race.stage !== "dice") throw err("El dado ya salió: responde la pregunta");
+    const turnId = room.race.turnOrder[room.race.turnIndex];
+    if (p.id !== turnId) throw err("No es tu turno");
+    const dice = 1 + randomInt(6);
+    room.race.dice = dice;
+    room.race.stage = "question";
+    startRaceQuestion(room);
+    room.announcement = `🎲 ${p.name} sacó un ${dice}.`;
+    return { dice };
+  },
+
+  // Maratón grupal: respuesta DIRECTA a la pregunta viva del turno (sin
+  // disco ni buzz). body.choice = el texto tocado; body.timeout = true si
+  // se acabaron los 10 s sin responder (no avanza y el turno pasa);
+  // body.techSkip = true si el audio no se oye (salto técnico: la
+  // pregunta se repone con otra, sin avance ni pérdida de turno).
+  // body.startedAt identifica la pregunta: si ya no es la viva (doble
+  // toque, panel viejo, o el servidor ya la expiró al leer el estado), la
+  // llamada se ignora. Solo responde quien tiene el turno.
   answer(room, body) {
     const p = authPlayer(room, body.token);
     if (!p) throw err("No autorizado");
-    if (room.mode !== "solo" || room.variant !== "marathon") throw err("Esta sala no es un maratón");
-    if (room.phase !== "playing" || !room.round || !room.marathon) throw err("No hay pregunta en curso");
+    if (room.mode !== "race") throw err("Esta sala no es un maratón");
+    if (room.phase !== "playing" || !room.race || room.race.stage !== "question" || !room.round) {
+      return { ignored: true }; // no hay pregunta viva: reporte tardío, no pasa nada
+    }
     const r = room.round;
-    if (r.stage !== "open") throw err("La pregunta ya se cerró");
+    if (r.stage !== "open") return { ignored: true };
     if (body.startedAt != null && Number(body.startedAt) !== r.startedAt) {
       return { ignored: true }; // pregunta vieja: ya avanzó
     }
+    if (p.id !== r.answererId) throw err("No es tu turno");
+    const race = room.race;
+    const dice = race.dice || 0;
     if (body.techSkip) {
-      room.marathon.questionIndex++;
-      startQuestion(room);
-      room.announcement = "⏭️ Canción saltada por problema de audio (no cuenta).";
-      return { skipped: true, lives: room.marathon.lives };
-    }
-    if (body.timeout) {
-      const res = loseMarathonLife(room, p, "timeout");
-      return { timeout: true, ...res };
+      race.questionIndex++;
+      startRaceQuestion(room);
+      room.announcement = "⏭️ Pregunta saltada por problema de audio (no cuenta).";
+      return { skipped: true, dice };
     }
     const part = r.askPart;
-    const st = soloStatsFor(room, p);
-    st.attempted++;
-    const ok = typeof body.choice === "string" && r.correct && body.choice === r.correct[part];
     // Marcado instantáneo (v8): la respuesta correcta viaja en la
     // respuesta de este answer para que el cliente marque la opción
     // tocada (✓/✗), resalte la correcta y enseñe «Era: …» en el flash.
     // Antes de responder, el cliente no la conoce. Se captura ANTES de
-    // avanzar: loseMarathonLife/startQuestion reemplazan la pregunta.
+    // avanzar el turno: nextRaceTurn/finishPhase reemplazan la ronda.
     const correctAnswer = r.correct ? r.correct[part] : null;
-    if (ok) {
-      p.points += 1; // en el maratón los puntos SON los aciertos
-      st.correctTotal++;
-      st.streak++;
-      room.marathon.questionIndex++;
-      startQuestion(room);
-      return { correct: true, correctAnswer, lives: room.marathon.lives };
+    if (body.timeout) {
+      const pos = race.positions[p.id] || 0;
+      nextRaceTurn(room);
+      room.announcement = `⏰ ${p.name} no respondió a tiempo: se queda en la casilla ${pos}.`;
+      return { timeout: true, correct: false, correctAnswer, dice, position: pos };
     }
-    const res = loseMarathonLife(room, p, "wrong");
-    return { correct: false, correctAnswer, ...res };
+    const ok = typeof body.choice === "string" && r.correct && body.choice === r.correct[part];
+    race.questionIndex++;
+    if (ok) {
+      // Avanza EXACTAMENTE las casillas del dado.
+      race.positions[p.id] = (race.positions[p.id] || 0) + dice;
+      const pos = race.positions[p.id];
+      if (pos >= RACE_GOAL) {
+        room.winnerId = p.id;
+        room.round = null;
+        finishPhase(room);
+        room.announcement = `🏆 ¡${p.name} llegó a la casilla ${pos} y ganó el Maratón!`;
+        return { correct: true, correctAnswer, dice, position: pos, finished: true, winner: p.name };
+      }
+      nextRaceTurn(room);
+      room.announcement = `✅ ${p.name} acertó y avanza ${dice} casilla${dice === 1 ? "" : "s"}: va en la ${pos}.`;
+      return { correct: true, correctAnswer, dice, position: pos };
+    }
+    const pos = race.positions[p.id] || 0;
+    nextRaceTurn(room);
+    room.announcement = `❌ ${p.name} falló: se queda en la casilla ${pos}.`;
+    return { correct: false, correctAnswer, dice, position: pos };
   },
 
   closeSong(room, body) {
     if (!isHost(room, body.token) && !isJudge(room, body.token)) throw err("No autorizado");
     if (room.phase !== "playing" || !room.round) throw err("No hay canción en curso");
-    if (room.mode === "solo" && room.variant === "marathon") {
-      // El maratón no usa closeSong: sus tiempos muertos pasan por la
-      // acción answer (timeout), que es la que descuenta la vida.
-      return { closed: false, marathon: true };
+    if (room.mode === "race") {
+      // La carrera no usa closeSong: sus preguntas muertas las cierra el
+      // servidor al leer el estado (expireRaceQuestionIfNeeded) o el
+      // reporte de timeout del propio jugador (acción answer).
+      return { closed: false, race: true };
     }
     if (room.mode === "solo") {
       if (room.round.stage === "answer") {

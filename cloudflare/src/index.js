@@ -23,6 +23,7 @@
 import {
   actions,
   authPlayer,
+  expireRaceQuestionIfNeeded,
   expireSoloAnswerIfNeeded,
   expireSoloOpenRoundIfNeeded,
   finalizeSoloIfTimeUp,
@@ -129,6 +130,15 @@ export class MusicKingRoom {
         await this.flushOutbox();
         await this.scheduleAlarm();
       }
+      // v20261217-10: la pregunta del Maratón grupal tampoco muere solo si
+      // el cliente del jugador reporta el timeout: si sus 10 s vencieron,
+      // la pregunta se cierra AQUÍ (quien tenía el turno se queda en su
+      // casilla y el dado pasa al siguiente) y el estado ya trae el turno
+      // nuevo.
+      if (expireRaceQuestionIfNeeded(this.room)) {
+        await this.persist();
+        await this.scheduleAlarm();
+      }
       return json(200, publicState(this.room, role, requester));
     }
 
@@ -202,7 +212,7 @@ export class MusicKingRoom {
     if (!this.room) return;
     const candidates = [];
     if (this.ttlAt) candidates.push(this.ttlAt);
-    if (this.room.mode === "solo" && this.room.variant !== "marathon" && this.room.phase === "playing" && this.room.startedAt) {
+    if (this.room.mode === "solo" && this.room.phase === "playing" && this.room.startedAt) {
       candidates.push(this.room.startedAt + (this.room.soloDurationMs || 120000) + SOLO_FINALIZE_DELAY_MS);
     }
     if (!candidates.length) return;
@@ -246,15 +256,50 @@ export class MusicKingRoom {
 }
 
 // ---------- Durable Object global: salón de récords del modo solo ----------
-// Una sola instancia ("global") compartida por todas las salas. Guarda tres
-// récords vigentes: mejor racha de aciertos seguidos (compiten el timed y
-// el maratón), más respuestas correctas en una partida individual timed (la
-// de 2 minutos; el récord histórico de 6 de Parra venía de las partidas de
-// 1 minuto y compite en la misma entrada) y más aciertos en un Quiz
-// Maratón (entrada separada). El antiguo récord de "menor tiempo a 20"
-// (fastestTime) quedó obsoleto al cambiar la mecánica del modo: ya no se
-// actualiza ni se usa; si un salón en vivo lo tuviera guardado, simplemente
-// queda ignorado.
+// Una sola instancia ("global") compartida por todas las salas. Desde la
+// v11 el salón guarda un TOP 3 POR JUGADOR en cada categoría viva (racha
+// más larga y más aciertos en una partida individual timed): cada nombre
+// aparece una sola vez por categoría, con su mejor marca; los empates
+// conviven (en empate manda la antigüedad: primero el que lo logró
+// antes). Antes el salón solo guardaba al campeón y solo cambiaba al
+// SUPERARLO: un amigo empató el 13 de Parra y no quedó registrado — por
+// eso Luis pidió el top 3. Los campos de siempre (bestStreak/mostCorrect)
+// se siguen alimentando como el #1 de cada lista, por compatibilidad.
+// La tercera entrada histórica, más aciertos en un Quiz Maratón
+// (mostMarathon), quedó SIN USO en la v10: el Maratón individual se quitó
+// y el grupal (carrera) no reporta récords — el dato guardado se conserva
+// en el salón pero ya no se alimenta ni se despliega en la tarjeta. El
+// antiguo récord de "menor tiempo a 20" (fastestTime) quedó obsoleto al
+// cambiar la mecánica del modo: ya no se actualiza ni se usa; si un salón
+// en vivo lo tuviera guardado, simplemente queda ignorado.
+
+// Inserta/actualiza la marca de UN jugador en una lista Top 3: si el
+// jugador ya está, solo mejora su propio renglón (nunca se duplica) y su
+// antigüedad se renueva (logró la marca nueva ahora); si no está, entra
+// con la antigüedad del momento. Orden: marca descendente y, en empate,
+// primero el de menor seq (el que lo logró antes). Devuelve la lista
+// recortada a 3, el puesto del jugador (-1 si quedó fuera) y si su
+// renglón cambió (mejora o entrada al top 3).
+function upsertTop(list, name, value) {
+  if (!name || !(value > 0)) return { list: list || [], rank: -1, changed: false };
+  const arr = [...(list || [])];
+  const nextSeq = () => arr.reduce((m, e) => Math.max(m, e.seq || 0), 0) + 1;
+  const ex = arr.find((e) => e.name === name);
+  let changed = false;
+  if (ex) {
+    if (value > ex.value) { ex.value = value; ex.seq = nextSeq(); changed = true; }
+  } else {
+    arr.push({ value, name, seq: nextSeq() });
+    changed = true;
+  }
+  arr.sort((a, b) => b.value - a.value || (a.seq || 0) - (b.seq || 0));
+  const top = arr.slice(0, 3);
+  const rank = top.findIndex((e) => e.name === name);
+  if (rank === -1) changed = false; // entró a la lista pero no al top 3
+  return { list: top, rank, changed };
+}
+const pubEntry = (e) => (e ? { value: e.value, name: e.name } : null);
+const pubTop = (list) => (list || []).map(pubEntry);
 
 export class RecordsHall {
   constructor(ctx, env) {
@@ -264,13 +309,27 @@ export class RecordsHall {
     this.queue = Promise.resolve(); // mismo mutex por instancia que las salas
     this.ctx.blockConcurrencyWhile(async () => {
       this.records = (await this.ctx.storage.get("records")) || {
-        bestStreak: null, // {value, name}
-        mostCorrect: null, // {value, name}
+        bestStreak: null, // {value, name} — espejo del #1 de topStreak
+        mostCorrect: null, // {value, name} — espejo del #1 de topCorrect
         mostMarathon: null, // {value, name}
         fastestTime: null, // {value (ms), name}
+        topStreak: [], // Top 3 por jugador: [{value, name, seq}]
+        topCorrect: [], // Top 3 por jugador: [{value, name, seq}]
       };
       // Salones creados antes del maratón no traen la entrada nueva.
       if (!("mostMarathon" in this.records)) this.records.mostMarathon = null;
+      // Migración v11: las listas Top 3 se siembran con los récords
+      // vigentes — quedan como el #1 de cada lista; nadie pierde su lugar.
+      let migrated = false;
+      if (!Array.isArray(this.records.topStreak)) {
+        this.records.topStreak = this.records.bestStreak ? [{ ...this.records.bestStreak, seq: 1 }] : [];
+        migrated = true;
+      }
+      if (!Array.isArray(this.records.topCorrect)) {
+        this.records.topCorrect = this.records.mostCorrect ? [{ ...this.records.mostCorrect, seq: 1 }] : [];
+        migrated = true;
+      }
+      if (migrated) await this.ctx.storage.put("records", this.records);
     });
   }
 
@@ -288,8 +347,17 @@ export class RecordsHall {
     const url = new URL(request.url);
     if (url.pathname === "/get" && request.method === "GET") {
       // serverVersion: el inicio (sin sesión, sin polling) también hace el
-      // handshake anti-caché comparando contra su CLIENT_VERSION.
-      return json(200, { ...this.records, serverVersion: SERVER_VERSION });
+      // handshake anti-caché comparando contra su CLIENT_VERSION. Las
+      // listas Top 3 salen limpias (sin el seq interno de antigüedad).
+      return json(200, {
+        bestStreak: this.records.bestStreak,
+        mostCorrect: this.records.mostCorrect,
+        mostMarathon: this.records.mostMarathon,
+        fastestTime: this.records.fastestTime,
+        topStreak: pubTop(this.records.topStreak),
+        topCorrect: pubTop(this.records.topCorrect),
+        serverVersion: SERVER_VERSION,
+      });
     }
     if (url.pathname === "/report" && request.method === "POST") {
       const { events } = await request.json();
@@ -301,25 +369,28 @@ export class RecordsHall {
     return json(404, { error: "Acción no encontrada" });
   }
 
-  // Aplica un evento y dice si implantó un récord nuevo (y cuál).
+  // Aplica un evento y dice si el jugador implantó/entró al Top 3 (y en
+  // qué puesto). Los campos de siempre quedan como espejo del #1.
   apply(ev) {
     if (!ev || typeof ev !== "object") return null;
     if (ev.type === "streak") {
       const value = ev.value | 0;
-      const isRecord = value > 0 && (!this.records.bestStreak || value > this.records.bestStreak.value);
-      if (isRecord) this.records.bestStreak = { value, name: ev.name };
-      return { type: "streak", record: isRecord, value, name: ev.name };
+      const r = upsertTop(this.records.topStreak, ev.name, value);
+      this.records.topStreak = r.list;
+      this.records.bestStreak = pubEntry(r.list[0]);
+      return { type: "streak", record: r.changed, value, name: ev.name, rank: r.rank };
     }
     if (ev.type === "game") {
       const res = { type: "game", record: false, name: ev.name };
-      if (
-        typeof ev.correctTotal === "number" &&
-        ev.correctTotal > 0 &&
-        (!this.records.mostCorrect || ev.correctTotal > this.records.mostCorrect.value)
-      ) {
-        this.records.mostCorrect = { value: ev.correctTotal, name: ev.name };
-        res.record = true;
-        res.mostCorrect = ev.correctTotal;
+      if (typeof ev.correctTotal === "number" && ev.correctTotal > 0) {
+        const r = upsertTop(this.records.topCorrect, ev.name, ev.correctTotal);
+        this.records.topCorrect = r.list;
+        this.records.mostCorrect = pubEntry(r.list[0]);
+        if (r.changed) {
+          res.record = true;
+          res.mostCorrect = ev.correctTotal;
+          res.rank = r.rank;
+        }
       }
       // ev.timeMs ya no se procesa: el récord de tiempo a 20 desapareció.
       return res;
@@ -344,7 +415,7 @@ export class RecordsHall {
 
 // ---------- Worker: enruta /api/* al Durable Object de la sala ----------
 
-const POST_ACTIONS = new Set(["join", "hostJoin", "judgeJoin", "setMode", "start", "playAgain", "buzz", "confirm", "answer", "closeSong", "continueRound"]);
+const POST_ACTIONS = new Set(["join", "hostJoin", "judgeJoin", "setMode", "start", "playAgain", "buzz", "confirm", "answer", "closeSong", "continueRound", "rollDice"]);
 
 function roomStub(env, code) {
   return env.ROOMS.get(env.ROOMS.idFromName(code));
