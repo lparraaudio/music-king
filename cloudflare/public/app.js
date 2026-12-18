@@ -9,7 +9,7 @@ const audio = document.getElementById("audio");
 // SERVER_VERSION del servidor (src/game.js): se suben juntos en cada
 // despliegue. Si el servidor anuncia otra versión, este cliente está viejo
 // (caché del teléfono) y la app se recarga sola una vez (checkServerVersion).
-const CLIENT_VERSION = "v20261217-11";
+const CLIENT_VERSION = "v20261217-12";
 
 // ---------- storage blindado ----------
 // TODO acceso a localStorage va envuelto en try/catch: un webview que lanza
