@@ -9,7 +9,7 @@ const audio = document.getElementById("audio");
 // SERVER_VERSION del servidor (src/game.js): se suben juntos en cada
 // despliegue. Si el servidor anuncia otra versión, este cliente está viejo
 // (caché del teléfono) y la app se recarga sola una vez (checkServerVersion).
-const CLIENT_VERSION = "v20261217-6";
+const CLIENT_VERSION = "v20261217-7";
 
 // ---------- storage blindado ----------
 // TODO acceso a localStorage va envuelto en try/catch: un webview que lanza
@@ -730,6 +730,7 @@ function renderHome(msg) {
   restoreInputs(snap);
   lastFullSig = fullSig(); // el inicio ya quedó construido con esta firma
   lastScreenSig = screenSig();
+  scrollToTop(); // el inicio también abre hasta arriba (v7)
 }
 
 // ---------- entrada sin fallos silenciosos ----------
@@ -967,7 +968,9 @@ function challengeHtml(r, isHost) {
   if (r.stage === "bench") inner += `<p class="instr">🪑 ¡Robo de la banca!</p>`;
   if (r.stage === "done" && r.answers) inner += `<div class="answers">Era <b>${esc(r.answers.title)}</b> — ${esc(r.answers.artist)}</div>`;
   inner += `</div>`;
-  return `<div class="card">${inner}</div>`;
+  // Al responder (stage answer) el reto se miniaturiza: manda el quiz y
+  // la pila completa debe caber en UNA pantalla de teléfono (v7).
+  return `<div class="card${r.stage === "answer" ? " challenge-mini" : ""}">${inner}</div>`;
 }
 
 function partButtons() {
@@ -1011,14 +1014,29 @@ function canBuzz(pv) {
 // abajo a la izquierda los puntos propios (maratón: los aciertos).
 // tickUpdate los actualiza EN SITIO, sin reconstruir la pantalla.
 function hudTexts(pv) {
-  if (!pv || pv.mode !== "solo") return null;
-  if (pv.variant === "marathon") {
-    const m = pv.marathon || { lives: 3, questionNumber: 1 };
-    const hearts = "❤️".repeat(Math.max(0, m.lives)) + "🖤".repeat(Math.max(0, 3 - m.lives));
-    return { clock: `${hearts} · P${m.questionNumber}`, points: pv.me ? `✅ ${pv.me.points} aciertos` : "" };
+  if (!pv) return null;
+  if (pv.mode === "solo") {
+    if (pv.variant === "marathon") {
+      const m = pv.marathon || { lives: 3, questionNumber: 1 };
+      const hearts = "❤️".repeat(Math.max(0, m.lives)) + "🖤".repeat(Math.max(0, 3 - m.lives));
+      return { clock: `${hearts} · P${m.questionNumber}`, points: pv.me ? `✅ ${pv.me.points} aciertos` : "" };
+    }
+    if (pv.solo && pv.solo.endsAt) {
+      return { clock: "⏱️ " + fmtTime(Math.max(0, pv.solo.endsAt - Date.now())), points: pv.me ? `⭐ ${pv.me.points} pts` : "" };
+    }
+    return null;
   }
-  if (pv.solo && pv.solo.endsAt) {
-    return { clock: "⏱️ " + fmtTime(Math.max(0, pv.solo.endsAt - Date.now())), points: pv.me ? `⭐ ${pv.me.points} pts` : "" };
+  // Duelos (v7): el HUD de las esquinas también manda aquí — arriba a la
+  // derecha el marcador de la batalla y el nº de canción; abajo a la
+  // izquierda los puntos propios. La vista de jugador ya NO lleva en flujo
+  // ni la línea de batalla, ni el número gigante, ni la tabla: solo el
+  // reto, el disco (y el quiz al responder) y este HUD.
+  if (pv.mode === "judge" || pv.mode === "nojudge") {
+    const d = pv.duel;
+    if (!d) return null;
+    const kw = (d.songsWon && d.songsWon[pv.kingId]) || 0;
+    const cw = (d.songsWon && d.songsWon[pv.challengerId]) || 0;
+    return { clock: `⚔️ ${kw} — ${cw} · 🎵 ${d.songNumber}`, points: pv.me ? `⭐ ${pv.me.points} pts` : "" };
   }
   return null;
 }
@@ -1028,10 +1046,46 @@ function hudHtml(pv) {
   return `<div class="hud hud-tr" id="hud-clock">${t.clock}</div><div class="hud hud-bl" id="hud-points">${t.points}</div>`;
 }
 
+// ---------- buzz verde/rojo y pausa «Continuar» (duelos, v7) ----------
+// Al registrarse un buzz en un duelo, el ganador se pinta VERDE y los
+// demás ROJO — sostenido mientras la ronda se resuelve (responde el
+// verde; califica el juez o confirma el rival; robos incluidos) y
+// durante la PAUSA final: en «done» la ronda NO avanza sola, la abre el
+// «Continuar» del jugador verde. Salvaguarda anti-atoro: el anfitrión y
+// el juez traen su propio «Continuar» (y su closeSong de siempre).
+function buzzState(pv) {
+  if (!pv || pv.mode === "solo" || pv.phase !== "playing" || !pv.round || !pv.me) return null;
+  const r = pv.round;
+  if (r.firstBuzzerId == null || r.stage === "open") return null;
+  return r.firstBuzzerId === pv.me.id ? "win" : "lose";
+}
+function buzzHtml(pv) {
+  const bs = buzzState(pv);
+  if (!bs) return "";
+  let name = "";
+  if (bs === "lose") {
+    const s = (pv.standings || []).find((p) => p.id === pv.round.firstBuzzerId);
+    name = s ? s.name : (pv.round.answererName || "");
+  }
+  const banner = bs === "win"
+    ? `<div class="buzz-banner buzz-win">🟢 ¡Ganaste el buzz! Responde tú.</div>`
+    : `<div class="buzz-banner buzz-lose">🔴 ${esc(name)} ganó el buzz</div>`;
+  return `<div class="buzz-glow buzz-${bs}"></div>` + banner;
+}
+function continueBtnHtml() {
+  return `<button class="green" id="btn-continue">Continuar →</button>`;
+}
+function wireContinue(token) {
+  const b = document.getElementById("btn-continue");
+  if (b) b.onclick = async () => { try { await api("/api/continueRound", { code: session.code, token }); fetchState(); } catch (e) { alert(e.message); } };
+}
+
 function discHtml(pv) {
   const me = pv.me;
   const enabled = canBuzz(pv);
   const cls = me.status === "king" ? "gold" : me.status === "challenger" ? "green" : "";
+  const bs = buzzState(pv);
+  const buzzCls = bs ? "buzz-" + bs : "";
   const spinning = pv.round && pv.round.stage === "open" ? "spinning" : "";
   // Con el quiz abierto (stage answer) el disco se encoge a miniatura: la
   // pantalla de juego debe caber en UNA pantalla de teléfono sin subir ni
@@ -1040,7 +1094,7 @@ function discHtml(pv) {
   const expiredSolo = pv.mode === "solo" && pv.round && (soloExpired(pv.round) || soloGameUp(pv));
   // La nota ⏰ existe siempre (oculta si no expiró): tickUpdate la muestra en
   // sitio al cumplirse los 10 s, sin reconstruir la pantalla ni recrear el disco.
-  return `<div class="disc-wrap"><button class="disc ${cls} ${spinning} ${mini}" id="disc" ${enabled ? "" : "disabled"}><span class="label">${esc(me.name)}</span></button></div><p class="instr${expiredSolo ? "" : " hidden"}" id="disc-expired-note">⏰</p>`;
+  return `<div class="disc-wrap"><button class="disc ${cls} ${spinning} ${mini} ${buzzCls}" id="disc" ${enabled ? "" : "disabled"}><span class="label">${esc(me.name)}</span></button></div><p class="instr${expiredSolo ? "" : " hidden"}" id="disc-expired-note">⏰</p>`;
 }
 
 // Panel de opción múltiple del modo solo timed: llega solo a quien apretó
@@ -1208,8 +1262,13 @@ function renderPlayer() {
   let html = `<h1>Music <span class="gold">King</span> 👑</h1>`;
   html += entrySlotHtml();
   if (pv.phase === "playing") html += hudHtml(pv);
+  if (pv.phase === "playing") html += buzzHtml(pv);
   if (pv.announcement) html += `<div class="announce">${esc(pv.announcement)}</div>`;
-  html += `<div class="mypoints"><div class="num" id="my-points-num">${me.points}</div><div class="lbl" id="my-points-lbl">${pv.mode === "solo" ? "puntos" : `puntos · Te faltan ${me.toWin} para ganar`}</div></div>`;
+  // El número GIGANTE de puntos solo vive fuera de la partida (lobby/fin):
+  // durante el juego los puntos van en el HUD fijo de la esquina (v7) —
+  // en flujo aparecían TRES veces (gigante + tabla + HUD) y la pila se
+  // salía de la pantalla del teléfono.
+  if (pv.phase !== "playing") html += `<div class="mypoints"><div class="num" id="my-points-num">${me.points}</div><div class="lbl" id="my-points-lbl">${pv.mode === "solo" ? "puntos" : `puntos · Te faltan ${me.toWin} para ganar`}</div></div>`;
   if (pv.phase === "lobby") {
     html += `<div class="card center"><h2>Ya estás dentro ✅</h2><p>La partida la empieza el anfitrión desde la pantalla principal.</p><p>Jugadores en la sala: <b>${pv.playerCount}</b></p></div>`;
   } else if (pv.phase === "finished") {
@@ -1217,15 +1276,15 @@ function renderPlayer() {
     html += `<div class="card center"><button class="secondary" id="btn-leave">Salir</button></div>`;
   } else if (pv.mode === "solo" && pv.variant === "marathon") {
     // Quiz Maratón: sin reloj total y sin disco — la pregunta con su
-    // material y sus opciones, y las vidas siempre a la vista.
-    html += marathonInfoHtml(pv);
+    // material y sus opciones. Vidas y aciertos viven en el HUD fijo
+    // (la línea en flujo de marathonInfoHtml duplicaba el HUD: fuera, v7).
     html += challengeHtml(pv.round, false);
     html += marathonPanelHtml(pv);
   } else {
-    // Durante la partida, lo esencial y en grande: la cuenta de los
-    // 2 minutos (solo timed), el reto, el disco y los puntos propios.
-    if (pv.mode === "solo" && pv.solo && pv.solo.endsAt) html += `<div class="big-timer" id="big-timer">⏱️ ${fmtTime(Math.max(0, pv.solo.endsAt - Date.now()))}</div>`;
-    if (pv.mode !== "solo") html += battleLineHtml(pv);
+    // Durante la partida, lo esencial y en grande: el reto, el disco y el
+    // quiz. El reloj de los 2 minutos y la línea de batalla viven en el
+    // HUD fijo de las esquinas (v7): en flujo duplicaban y empujaban el
+    // disco fuera de la pantalla del teléfono.
     html += challengeHtml(pv.round, false);
     html += discHtml(pv);
     html += quizPanelHtml(pv);
@@ -1244,6 +1303,11 @@ function renderPlayer() {
     }
     html += `</div>`;
   }
+  // Pausa de duelos (v7): la ronda ya se resolvió («done») y NO avanza
+  // sola — el jugador verde (quien ganó el buzz) la abre con «Continuar».
+  if (pv.phase === "playing" && pv.mode !== "solo" && pv.round && pv.round.stage === "done" && pv.me && pv.round.firstBuzzerId === pv.me.id) {
+    html += `<div class="card center">${continueBtnHtml()}</div>`;
+  }
   if (pv.phase !== "playing") html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(pv.standings, pv.mode)}</div>`;
   if (pv.phase !== "finished") html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
   app.innerHTML = html;
@@ -1253,6 +1317,7 @@ function renderPlayer() {
   if (disc) disc.onclick = async () => { try { await api("/api/buzz", { code: session.code, token: session.token }); fetchState(); } catch (e) { alert(e.message); } };
   wireQuiz(session.token);
   wireMarathon(session.token);
+  wireContinue(session.token);
   wireAudioButtons();
   const rev = document.getElementById("btn-reveal");
   if (rev) rev.onclick = () => { answersRevealed = true; revealKey = confirmKey; render(); };
@@ -1292,6 +1357,11 @@ function renderJudge() {
       if (r.stage === "rival" || r.stage === "bench" || r.stage === "done") {
         html += `<div class="card center"><button class="secondary" id="btn-close">Cerrar canción y seguir →</button></div>`;
       }
+      // Pausa de duelos (v7): con la ronda resuelta, el juez también trae
+      // su «Continuar» equivalente (salvaguarda anti-atoro del verde).
+      if (r.stage === "done") {
+        html += `<div class="card center">${continueBtnHtml()}</div>`;
+      }
     }
   }
   html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings, st.mode)}</div>`;
@@ -1301,6 +1371,7 @@ function renderJudge() {
   if (leave) leave.onclick = () => { session = null; saveSession(); clearInterval(pollTimer); renderHome(); };
   const close = document.getElementById("btn-close");
   if (close) close.onclick = async () => { try { await api("/api/closeSong", { code: session.code, token: session.token }); answersRevealed = false; fetchState(); } catch (e) { alert(e.message); } };
+  wireContinue(session.token);
   if (state.round && state.round.stage === "answer" && answersRevealed) {
     wirePartButtons(async () => {
       try { await api("/api/confirm", { code: session.code, token: session.token, parts: confirmParts }); answersRevealed = false; fetchState(); }
@@ -1353,8 +1424,13 @@ function hostPv(st) {
 function renderHost() {
   const st = state;
   const epv = hostPv(st); // vista de jugador efectiva: real o sintetizada (arreglo A)
-  let html = `<h1>Music <span class="gold">King</span> 👑</h1><p class="sub">Pantalla principal · Sala</p><div class="code">${esc(st.code)}</div>`;
-  html += `<p class="center judge-line">Código de juez: <span class="code small">${esc(st.judgeCode || "")}</span></p>`;
+  // Cabecera en partida (v7): UNA línea chica con la sala. La cabecera
+  // grande (título + código en letras enormes + código de juez) empujaba
+  // el reto fuera de la primera pantalla del teléfono; completa solo
+  // fuera de la partida, donde sí hace falta (lobby y final).
+  let html = st.phase === "playing"
+    ? `<p class="room-line">Sala ${esc(st.code)} · Pantalla principal</p>`
+    : `<h1>Music <span class="gold">King</span> 👑</h1><p class="sub">Pantalla principal · Sala</p><div class="code">${esc(st.code)}</div><p class="center judge-line">Código de juez: <span class="code small">${esc(st.judgeCode || "")}</span></p>`;
   html += entrySlotHtml();
   if (st.phase === "playing" && epv) html += hudHtml(epv);
   if (st.announcement) html += `<div class="announce">${esc(st.announcement)}</div>`;
@@ -1386,39 +1462,51 @@ function renderHost() {
     html += `<div class="card center"><button class="green" id="btn-again">${st.mode === "solo" ? "🔁 Volver a intentarlo" : "🔁 Otra partida"}</button><button class="secondary" id="btn-leave">Salir</button></div>`;
   } else if (st.mode === "solo" && st.variant === "marathon") {
     // Quiz Maratón en la pantalla principal: el material suena/se ve aquí y
-    // las opciones llegan por la vista de jugador (sin disco).
-    if (epv && epv.me) html += marathonInfoHtml(epv);
+    // las opciones llegan por la vista de jugador (sin disco). Vidas y
+    // aciertos viven en el HUD fijo (sin línea en flujo que lo duplique).
     html += challengeHtml(st.round, true);
     if (epv) html += marathonPanelHtml(epv);
   } else if (st.mode === "solo") {
-    // El elemento central del modo timed: la cuenta regresiva de los
-    // 2 minutos, en grande.
-    if (st.solo && st.solo.endsAt) html += `<div class="big-timer" id="big-timer">⏱️ ${fmtTime(Math.max(0, st.solo.endsAt - Date.now()))}</div>`;
+    // El reloj de los 2 minutos vive en el HUD fijo (v7): en flujo era un
+    // reloj gigante duplicado que empujaba el disco fuera de pantalla.
     html += challengeHtml(st.round, true);
     // Disco y opción múltiple del anfitrión-jugador (juega desde esta pantalla).
     // Con la vista efectiva (arreglo A) el disco se pinta SIEMPRE que haya
     // ronda y el anfitrión juegue, aunque el fetch extra haya fallado: el
     // quiz espera a la vista real (trae las opciones), el disco no.
     if (session.playerToken && epv && epv.me) {
-      html += `<div class="card"><div class="mypoints"><div class="num" id="my-points-num">${epv.me.points}</div><div class="lbl" id="my-points-lbl">puntos</div></div>${discHtml(epv)}</div>`;
+      html += `<div class="card">${discHtml(epv)}</div>`;
       html += quizPanelHtml(epv);
     } else if (session.playerToken) {
       html += `<div class="card center"><p class="instr">⏳ Cargando tu disco…</p></div>`;
     }
   } else {
     html += battleLineHtml(st);
+    if (epv) html += buzzHtml(epv);
     html += challengeHtml(st.round, true);
     if (st.round && (st.round.stage === "rival" || st.round.stage === "bench" || st.round.stage === "done" || st.round.stage === "open")) {
       html += `<button class="secondary" id="btn-close">⏭️ Siguiente</button>`;
     }
-    // Disco del anfitrión-jugador
+    // Pausa de duelos (v7): con la ronda resuelta, la pantalla principal
+    // trae su «Continuar» — es el del jugador verde si el anfitrión juega
+    // aquí (se envía con su token de jugador) y la salvaguarda del
+    // anfitrión en cualquier caso.
+    if (st.round && st.round.stage === "done") {
+      html += `<div class="card center">${continueBtnHtml()}</div>`;
+    }
+    // Disco del anfitrión-jugador (sin número gigante en flujo: sus puntos
+    // viven en el HUD fijo de la esquina, v7).
     if (session.playerToken && epv && epv.me) {
-      html += `<div class="card"><div class="mypoints"><div class="num" id="my-points-num">${epv.me.points}</div><div class="lbl" id="my-points-lbl">puntos · te faltan ${epv.me.toWin}</div></div>${discHtml(epv)}</div>`;
+      html += `<div class="card">${discHtml(epv)}</div>`;
     } else if (session.playerToken) {
       html += `<div class="card center"><p class="instr">⏳ Cargando tu disco…</p></div>`;
     }
   }
-  html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings, st.mode)}</div>`;
+  // Tabla de puntos (v7): durante la partida SOLO en la pantalla principal
+  // pura (anfitrión que no juega en esta pantalla). En la vista combinada
+  // (anfitrión-jugador) y en la de jugador la tabla se comía media
+  // pantalla: su casa es la principal y la pantalla final.
+  if (st.phase !== "playing" || !session.playerToken) html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings, st.mode)}</div>`;
   if (st.phase !== "finished") html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
   app.innerHTML = html;
   const leave = document.getElementById("btn-leave");
@@ -1457,6 +1545,9 @@ function renderHost() {
   if (start) start.onclick = async () => { try { await api("/api/start", { code: session.code, hostToken: session.token }); fetchState(); } catch (e) { alert(e.message); } };
   const close = document.getElementById("btn-close");
   if (close) close.onclick = async () => { try { await api("/api/closeSong", { code: session.code, token: session.token }); fetchState(); } catch (e) { alert(e.message); } };
+  // «Continuar» de la pausa: con el token de jugador si el verde es el
+  // anfitrión-jugador; si no, con el del anfitrión (salvaguarda).
+  wireContinue(epv && epv.me && st.round && st.round.firstBuzzerId === epv.me.id && session.playerToken ? session.playerToken : session.token);
   const disc = document.getElementById("disc");
   if (disc) disc.onclick = async () => { try { await api("/api/buzz", { code: session.code, token: session.playerToken }); fetchState(); } catch (e) { alert(e.message); } };
   wireAudioButtons();
@@ -1489,9 +1580,6 @@ function playEntrance() {
 // giro, el scroll no se mueve y los botones nunca desaparecen bajo el dedo.
 function tickUpdate() {
   if (!session || !state) return;
-  // Cuenta regresiva de los 2 minutos (modo solo timed; anfitrión y jugador).
-  const bt = document.getElementById("big-timer");
-  if (bt && state.solo && state.solo.endsAt) bt.textContent = "⏱️ " + fmtTime(Math.max(0, state.solo.endsAt - Date.now()));
   // HUD fijo: el contador general (arriba a la derecha) y los puntos
   // propios (abajo a la izquierda) se actualizan EN SITIO en cada tick.
   const hc = document.getElementById("hud-clock");
@@ -1549,28 +1637,21 @@ function tickUpdate() {
   }
 }
 
-// ---------- auto-scroll a la zona de respuesta (nota 2) ----------
-// Al picar el disco y aparecer el quiz (o la pregunta del maratón, o el
-// panel de confirmación del rival), la pantalla baja SOLA y suave hasta
-// las preguntas: Luis tenía que bajar con el mouse. Se dispara una sola
-// vez por zona y ronda/pregunta (la clave es el startedAt): los rebuilds
-// de la misma ronda no vuelven a mover el scroll.
-let scrollKeys = {};
-function scrollToAnswerZones() {
-  if (!state || !state.round) return;
-  const zones = [
-    ["quiz-panel", "q" + state.round.startedAt],
-    ["m-panel", "m" + state.round.startedAt],
-    ["confirm-panel", "c" + state.round.startedAt + "|" + (state.round.answererId || "")],
-  ];
-  for (const [id, key] of zones) {
-    const el = document.getElementById(id);
-    if (!el) { scrollKeys[id] = ""; continue; }
-    if (scrollKeys[id] !== key) {
-      scrollKeys[id] = key;
-      try { el.scrollIntoView({ behavior: "smooth", block: "start" }); } catch { /* sin scroll disponible */ }
-    }
-  }
+// ---------- cada pantalla/ronda nueva abre HASTA ARRIBA (v7) ----------
+// Luis: al empezar la partida o la ronda, «la letra sale a la mitad» — la
+// tarjeta del reto quedaba cortada arriba, bajo la barra del navegador, y
+// había que subir para leerla entera: la vista CONSERVABA el
+// desplazamiento de la pantalla anterior a través de las reconstrucciones.
+// Regla nueva: toda pantalla nueva (la firma de pantalla incluye la
+// identidad de la ronda: startedAt y stage, así que cada ronda y cada
+// apertura del quiz cuentan como pantalla nueva) se abre con scroll a 0.
+// Ya NO hay auto-scroll a la zona de respuesta (la nota 2 lo pedía cuando
+// la pila era larga): con la pila de una sola pantalla (100dvh) el quiz
+// cabe a la vista sin bajar, y bajar solo escondía el reto.
+function scrollToTop() {
+  try { if (typeof window !== "undefined" && typeof window.scrollTo === "function") window.scrollTo(0, 0); } catch { /* sin scroll disponible */ }
+  try { if (typeof document !== "undefined" && document.documentElement) document.documentElement.scrollTop = 0; } catch { /* sin scroll disponible */ }
+  try { if (typeof document !== "undefined" && document.body) document.body.scrollTop = 0; } catch { /* sin scroll disponible */ }
 }
 
 function render() {
@@ -1608,7 +1689,9 @@ function render() {
   // Animación de entrada: solo cuando la PANTALLA cambia (navegación), no en
   // cada tick del polling ni en cambios menores de UI dentro de la pantalla.
   if (lastScreenSig !== prevScreen) playEntrance();
-  scrollToAnswerZones();
+  // Pantalla nueva = vista hasta arriba (v7): jamás se hereda el
+  // desplazamiento de la pantalla anterior.
+  if (lastScreenSig !== prevScreen) scrollToTop();
 }
 
 function renderNow() {
@@ -1635,4 +1718,16 @@ function renderNow() {
   restoreInputs(snap);
 }
 
-if (session) startPolling(); else renderHome();
+// ---------- acceso NUEVO siempre (v7, Luis) ----------
+// Se acabó la reanudación de sesiones: al cargar la página, cualquier
+// sesión guardada se DESCARTA y se aterriza SIEMPRE en el paso 1 (el
+// nombre, pre-llenado con el recordado). Nada de volver a la sala o a la
+// partida anterior aunque haya quedado a medias. Única excepción: el
+// link de invitación (?sala=XXXX) sigue llevando al flujo de unirse a
+// esa sala — eso también es un acceso nuevo, no una reanudación (el
+// parámetro ya quedó leído en SALA_PARAM y renderHome abre la sección de
+// grupo con el código puesto). La sesión solo nace y vive DENTRO de la
+// visita: si el servidor la da por expirada a media visita, fetchState
+// aterriza con su aviso («Tu sesión expiró») como siempre.
+if (session) { session = null; saveSession(); }
+renderHome();
