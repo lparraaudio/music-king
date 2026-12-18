@@ -9,7 +9,7 @@ const audio = document.getElementById("audio");
 // SERVER_VERSION del servidor (src/game.js): se suben juntos en cada
 // despliegue. Si el servidor anuncia otra versión, este cliente está viejo
 // (caché del teléfono) y la app se recarga sola una vez (checkServerVersion).
-const CLIENT_VERSION = "v20261217-7";
+const CLIENT_VERSION = "v20261217-8";
 
 // ---------- storage blindado ----------
 // TODO acceso a localStorage va envuelto en try/catch: un webview que lanza
@@ -605,6 +605,7 @@ function restoreInputs(snap) {
 // expiró») muestra el paso 2 con el aviso pintado, como siempre.
 let nameStep = true;
 function renderHome(msg) {
+  clearGradeFlash(); // al salir al inicio no queda ningún flash de calificación colgado
   quickPrevia = false;
   const snap = captureInputs();
   if ((!savedName() || nameStep) && !msg) {
@@ -1136,8 +1137,11 @@ function wireQuiz(token) {
     quizError = "";
     render();
     try {
-      await api("/api/confirm", { code: session.code, token, choices: quizChoices });
+      const res = await api("/api/confirm", { code: session.code, token, choices: quizChoices });
       quizSending = false;
+      // Marcado instantáneo (v8): con el detalle que devuelve el servidor
+      // se pinta el flash de calificación SOBRE la ronda que ya avanzó.
+      showSoloFlash(res);
       render(); // el botón se rehabilita YA, sin esperar al siguiente estado
       fetchState();
     } catch (e) {
@@ -1146,6 +1150,99 @@ function wireQuiz(token) {
       render();
     }
   };
+}
+
+// ---------- marcado instantáneo de la calificación (v8) ----------
+// Nota de Luis jugando la v7: «Cada vez que sea un acertado debería de
+// salir algo también cuando es erróneo… que te marque si le atinaste o
+// no… algo rápido». Al confirmar (solo timed) o al responder (maratón),
+// el servidor devuelve el detalle de la calificación y el cliente pinta
+// un FLASH grande y breve (~1.4 s): el quiz recién respondido con cada
+// opción elegida marcada ✓ verde o ✗ roja y la correcta resaltada, bajo
+// un «✅ ¡Correcto!» con los puntos o un «❌» con «Era: …».
+// El flash vive en una capa FIJA fuera de #app (#grade-flash, con
+// pointer-events: none): no reconstruye la pantalla, no empuja contenido,
+// no crea scroll (regla de la v7) y NO bloquea ningún toque — la
+// siguiente ronda ya está abierta debajo, con su disco funcionando, y si
+// el servidor avanzó durante el flash el disco responde en cuanto el
+// flash se va (y durante, porque los toques lo atraviesan). Su pintado
+// no pasa por la firma de pantalla: sobrevive a las reconstrucciones.
+const GRADE_FLASH_MS = 1400; // «algo rápido»: ni pausa larga ni freno al ritmo
+let gradeFlash = null; // { html, until }
+let gradeFlashTimer = null;
+function gradeFlashEl() {
+  let el = null;
+  try { el = document.getElementById("grade-flash"); } catch { el = null; }
+  if (!el) {
+    // Respaldo: si el cascarón no trajo la capa (caché vieja del index),
+    // se crea al vuelo y se cuelga del body.
+    try {
+      el = document.createElement("div");
+      el.id = "grade-flash";
+      if (document.body && typeof document.body.appendChild === "function") document.body.appendChild(el);
+    } catch { el = null; }
+  }
+  return el;
+}
+function paintGradeFlash() {
+  const el = gradeFlashEl();
+  if (!el) return;
+  const html = gradeFlash ? gradeFlash.html : "";
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+function showGradeFlash(html) {
+  gradeFlash = { html, until: Date.now() + GRADE_FLASH_MS };
+  paintGradeFlash();
+  if (gradeFlashTimer) clearTimeout(gradeFlashTimer);
+  gradeFlashTimer = setTimeout(() => { gradeFlashTimer = null; gradeFlash = null; paintGradeFlash(); }, GRADE_FLASH_MS + 40);
+}
+function clearGradeFlash() {
+  if (!gradeFlash && !gradeFlashTimer) return; // nada que limpiar: ni se toca el DOM
+  gradeFlash = null;
+  if (gradeFlashTimer) { clearTimeout(gradeFlashTimer); gradeFlashTimer = null; }
+  paintGradeFlash();
+}
+// Las 4 opciones de una parte, pintadas con el resultado: la elegida con
+// ✓ si era la correcta (verde) o ✗ si no (roja); la correcta no elegida
+// resaltada en verde; el resto, atenuado.
+function gfOptsHtml(options, chosen, correct) {
+  return (options || []).map((o) => {
+    let cls = "gf-opt dim", mark = "";
+    if (o === chosen && o === correct) { cls = "gf-opt ok"; mark = " ✓"; }
+    else if (o === chosen) { cls = "gf-opt bad"; mark = " ✗"; }
+    else if (o === correct) { cls = "gf-opt era"; mark = " ✓"; }
+    return `<span class="${cls}">${esc(o)}${mark}</span>`;
+  }).join("");
+}
+const GF_PART_LABELS = { title: "🎵 Título", artist: "🎤 Artista" };
+// Flash del solo timed, desde el detalle del /api/confirm (results +
+// options que devuelve el servidor; sin detalle — servidor viejo — no se
+// pinta nada: jamás se inventa una calificación en el cliente).
+function showSoloFlash(res) {
+  if (!res || !res.results) return;
+  const parts = ["title", "artist"].filter((p) => res.results[p]);
+  if (!parts.length) return;
+  const scored = typeof res.scored === "number" ? res.scored : parts.filter((p) => res.results[p].ok).length;
+  let head, headCls, sub;
+  if (scored >= parts.length) { head = "✅ ¡Correcto!"; headCls = "ok"; sub = `+${scored} punto${scored === 1 ? "" : "s"}`; }
+  else if (scored > 0) { head = "✅ ¡A medias!"; headCls = "ok"; sub = `+${scored} punto${scored === 1 ? "" : "s"}`; }
+  else { head = "❌ ¡No era!"; headCls = "bad"; sub = "−1 punto"; }
+  let body = "";
+  for (const p of parts) {
+    const r = res.results[p];
+    body += `<p class="gf-label">${GF_PART_LABELS[p] || p}</p><div class="gf-opts">${gfOptsHtml(res.options && res.options[p], r.chosen, r.correct)}</div>`;
+    if (!r.ok) body += `<p class="gf-era">Era: <b>${esc(r.correct)}</b></p>`;
+  }
+  showGradeFlash(`<div class="gf-card"><div class="gf-head ${headCls}">${head}</div><div class="gf-sub">${sub}</div>${body}</div>`);
+}
+// Flash del maratón: una sola pregunta — la opción tocada, la correcta
+// que devuelve el servidor en correctAnswer y las 4 opciones en pantalla.
+function showMarathonFlash(res, chosen, options) {
+  if (!res || typeof res.correct !== "boolean") return;
+  const correct = typeof res.correctAnswer === "string" ? res.correctAnswer : (res.correct ? chosen : null);
+  const head = res.correct ? "✅ ¡Correcto!" : "❌ ¡No era!";
+  const sub = res.correct ? "+1 punto" : `Era: <b>${esc(correct || "")}</b>`;
+  showGradeFlash(`<div class="gf-card"><div class="gf-head ${res.correct ? "ok" : "bad"}">${head}</div><div class="gf-sub">${sub}</div><div class="gf-opts">${gfOptsHtml(options, chosen, correct)}</div></div>`);
 }
 
 // ---------- Quiz Maratón (cliente) ----------
@@ -1174,12 +1271,19 @@ function wireMarathon(token) {
   app.querySelectorAll(".m-opt").forEach((b) => {
     b.onclick = async () => {
       if (mSending) return;
+      // Para el flash de calificación (v8): la opción tocada y las 4 que
+      // había en pantalla se capturan ANTES de enviar — al volver la
+      // respuesta, la pregunta ya avanzó en el servidor.
+      const chosen = b.dataset.opt;
+      const allOpts = [...app.querySelectorAll(".m-opt")].map((x) => x.dataset.opt);
       mSending = true;
       mError = "";
       render();
       try {
-        await api("/api/answer", { code: session.code, token, choice: b.dataset.opt, startedAt: state && state.round ? state.round.startedAt : undefined });
+        const res = await api("/api/answer", { code: session.code, token, choice: chosen, startedAt: state && state.round ? state.round.startedAt : undefined });
         mSending = false;
+        // Un reporte ignorado (pregunta vieja) no pinta flash: no calificó nada.
+        if (res && !res.ignored) showMarathonFlash(res, chosen, allOpts);
         render(); // las opciones se rehabilitan YA, sin esperar al siguiente estado
         fetchState();
       } catch (e) {
@@ -1579,6 +1683,10 @@ function playEntrance() {
 // estructural se reemplaza, la foto no se recrea, el disco no reinicia su
 // giro, el scroll no se mueve y los botones nunca desaparecen bajo el dedo.
 function tickUpdate() {
+  // Flash de calificación (v8): su temporizador lo retira a los ~1.4 s;
+  // si el navegador lo ahogó en segundo plano, el primer tick tras vencer
+  // lo retira igual. Vive fuera de #app: retirarlo no reconstruye nada.
+  if (gradeFlash && Date.now() >= gradeFlash.until) { gradeFlash = null; paintGradeFlash(); }
   if (!session || !state) return;
   // HUD fijo: el contador general (arriba a la derecha) y los puntos
   // propios (abajo a la izquierda) se actualizan EN SITIO en cada tick.

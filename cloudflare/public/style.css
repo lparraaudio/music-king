@@ -46,7 +46,7 @@ body::before {
   content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
   background:
     linear-gradient(180deg, rgba(0, 0, 0, .50), rgba(0, 0, 0, .72) 55%, rgba(0, 0, 0, .86)),
-    url("/wave-bg.webp?v=20261217-7") center 22% / cover no-repeat;
+    url("/wave-bg.webp?v=20261217-8") center 22% / cover no-repeat;
   opacity: .62;
 }
 body:has(#app.in-game)::before { opacity: .13; }
@@ -284,6 +284,43 @@ tr.leader td:last-child { border-radius: 0 12px 12px 0; }
 .disc.buzz-win { box-shadow: 0 0 0 4px rgba(46, 230, 120, .95), 0 0 54px rgba(46, 230, 120, .55), inset 0 0 0 1px rgba(46, 230, 120, .5), inset 0 0 70px rgba(0, 0, 0, .85); }
 .disc.buzz-lose { box-shadow: 0 0 0 4px rgba(255, 70, 70, .9), 0 0 54px rgba(255, 70, 70, .45), inset 0 0 0 1px rgba(255, 70, 70, .5), inset 0 0 70px rgba(0, 0, 0, .85); }
 
+/* Flash de calificación (v8): el marcado instantáneo del modo solo
+   (timed y maratón) — «que te marque si le atinaste o no, algo rápido».
+   Capa FIJA a pantalla completa, centrada, con pointer-events: none:
+   no bloquea ningún toque (el disco de la ronda siguiente, que ya está
+   abierta debajo, responde a través de ella), no empuja contenido y no
+   crea scroll (regla de la v7). Vacía no se ve ni ocupa: display none.
+   El cliente la llena por ~1.4 s con el quiz recién respondido: la
+   opción elegida ✓ verde o ✗ roja y la correcta resaltada. */
+#grade-flash {
+  position: fixed; inset: 0; z-index: 70; pointer-events: none;
+  display: flex; align-items: center; justify-content: center; padding: 18px;
+}
+#grade-flash:empty { display: none; }
+.gf-card {
+  width: 100%; max-width: 520px; text-align: center;
+  background: linear-gradient(165deg, rgba(10, 26, 40, .96), rgba(2, 8, 16, .97));
+  border: 1px solid var(--line); border-radius: 24px; padding: 20px 18px 16px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, .7), inset 0 1px 0 rgba(160, 220, 255, .12);
+  animation: gf-pop .16s ease-out;
+}
+@keyframes gf-pop { from { opacity: 0; transform: scale(.92); } to { opacity: 1; transform: scale(1); } }
+.gf-head { font-size: 2.1rem; font-weight: 800; line-height: 1.15; }
+.gf-head.ok { color: #3ce882; }
+.gf-head.bad { color: #ff6b6b; }
+.gf-sub { font-size: 1.3rem; font-weight: 700; margin: 2px 0 6px; }
+.gf-label { font-size: 1.05rem; font-weight: 750; color: var(--accent); margin: 10px 0 0; letter-spacing: .02em; }
+.gf-opts { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 7px; }
+.gf-opt {
+  padding: 9px 13px; border-radius: 999px; font-size: 1.02rem; font-weight: 650;
+  border: 1.5px solid rgba(255, 255, 255, .16); background: rgba(2, 10, 18, .66); color: #fff;
+}
+.gf-opt.dim { opacity: .45; }
+.gf-opt.ok { border-color: rgba(46, 230, 120, .95); background: rgba(16, 84, 42, .60); color: #c9ffe0; }
+.gf-opt.bad { border-color: rgba(255, 90, 90, .95); background: rgba(110, 20, 20, .60); color: #ffd9d9; }
+.gf-opt.era { border-color: rgba(46, 230, 120, .95); background: rgba(16, 84, 42, .30); color: #c9ffe0; box-shadow: 0 0 0 3px rgba(46, 230, 120, .28); }
+.gf-era { margin-top: 5px; font-size: 1.12rem; color: #c9ffe0; }
+
 .part-btns { display: grid; gap: 10px; margin-top: 10px; }
 .part-btn {
   background: rgba(2, 10, 18, .55); color: #fff;
@@ -310,6 +347,7 @@ ol.steps { font-size: 1.2rem; line-height: 1.7; padding-left: 22px; }
 @media (prefers-reduced-motion: reduce) {
   .disc.spinning::before { animation: none; }
   .buzz-glow.buzz-win { animation: none; }
+  .gf-card { animation: none; }
   #app.screen-in > * { animation: none; }
   button, input, .bar > div { transition: none; }
 }
