@@ -280,21 +280,40 @@ export class MusicKingRoom {
 // primero el de menor seq (el que lo logró antes). Devuelve la lista
 // recortada a 3, el puesto del jugador (-1 si quedó fuera) y si su
 // renglón cambió (mejora o entrada al top 3).
+// La identidad del jugador no distingue mayúsculas ni espacios de los
+// bordes: «PARRA» y «Parra» son el mismo renglón (v12; en vivo el salón
+// llegó a mostrarlos como dos jugadores en la racha).
+const topKey = (name) => String(name || "").trim().toLowerCase();
+// Fusiona duplicados por identidad quedándose con la mejor marca (y la
+// grafía de esa marca; en empate, la más antigua).
+function mergeTop(list) {
+  const byKey = new Map();
+  for (const e of list || []) {
+    if (!e || !topKey(e.name)) continue;
+    const cur = byKey.get(topKey(e.name));
+    if (!cur || e.value > cur.value || (e.value === cur.value && (e.seq || 0) < (cur.seq || 0))) {
+      byKey.set(topKey(e.name), { ...e });
+    }
+  }
+  return [...byKey.values()]
+    .sort((a, b) => b.value - a.value || (a.seq || 0) - (b.seq || 0))
+    .slice(0, 3);
+}
 function upsertTop(list, name, value) {
-  if (!name || !(value > 0)) return { list: list || [], rank: -1, changed: false };
-  const arr = [...(list || [])];
+  if (!name || !(value > 0)) return { list: mergeTop(list), rank: -1, changed: false };
+  const arr = mergeTop(list);
   const nextSeq = () => arr.reduce((m, e) => Math.max(m, e.seq || 0), 0) + 1;
-  const ex = arr.find((e) => e.name === name);
+  const ex = arr.find((e) => topKey(e.name) === topKey(name));
   let changed = false;
   if (ex) {
-    if (value > ex.value) { ex.value = value; ex.seq = nextSeq(); changed = true; }
+    if (value > ex.value) { ex.value = value; ex.name = name; ex.seq = nextSeq(); changed = true; }
   } else {
     arr.push({ value, name, seq: nextSeq() });
     changed = true;
   }
   arr.sort((a, b) => b.value - a.value || (a.seq || 0) - (b.seq || 0));
   const top = arr.slice(0, 3);
-  const rank = top.findIndex((e) => e.name === name);
+  const rank = top.findIndex((e) => topKey(e.name) === topKey(name));
   if (rank === -1) changed = false; // entró a la lista pero no al top 3
   return { list: top, rank, changed };
 }
@@ -327,6 +346,18 @@ export class RecordsHall {
       }
       if (!Array.isArray(this.records.topCorrect)) {
         this.records.topCorrect = this.records.mostCorrect ? [{ ...this.records.mostCorrect, seq: 1 }] : [];
+        migrated = true;
+      }
+      // v12: fusiona renglones duplicados por mayúsculas («PARRA»/«Parra»)
+      // que ya vivan en el salón, sin esperar a la siguiente partida.
+      const mergedStreak = mergeTop(this.records.topStreak);
+      const mergedCorrect = mergeTop(this.records.topCorrect);
+      if (JSON.stringify(mergedStreak) !== JSON.stringify(this.records.topStreak) ||
+          JSON.stringify(mergedCorrect) !== JSON.stringify(this.records.topCorrect)) {
+        this.records.topStreak = mergedStreak;
+        this.records.topCorrect = mergedCorrect;
+        this.records.bestStreak = pubEntry(mergedStreak[0]);
+        this.records.mostCorrect = pubEntry(mergedCorrect[0]);
         migrated = true;
       }
       if (migrated) await this.ctx.storage.put("records", this.records);

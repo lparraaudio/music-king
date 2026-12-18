@@ -58,7 +58,7 @@ export const RACE_QUESTION_MS = SOLO_EXPOSURE_MS; // cada pregunta del Maratón 
 // y atorón eran de un cliente que nunca recibió las correcciones) y la app
 // se recarga sola UNA vez a la URL con ?v= nuevo. DEBE coincidir con el
 // CLIENT_VERSION de public/app.js y con los ?v= de public/index.html.
-export const SERVER_VERSION = "v20261217-11";
+export const SERVER_VERSION = "v20261217-12";
 
 // Preguntas del quiz del modo solo (timed) según la categoría del reto:
 // Escucha pregunta título y artista; Foto solo el artista; Letra solo el título.
