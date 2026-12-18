@@ -53,7 +53,7 @@ export const MARATHON_LIVES = 3; // vidas del Quiz Maratón
 // y atorón eran de un cliente que nunca recibió las correcciones) y la app
 // se recarga sola UNA vez a la URL con ?v= nuevo. DEBE coincidir con el
 // CLIENT_VERSION de public/app.js y con los ?v= de public/index.html.
-export const SERVER_VERSION = "v20261217-7";
+export const SERVER_VERSION = "v20261217-8";
 
 // Preguntas del quiz del modo solo (timed) según la categoría del reto:
 // Escucha pregunta título y artista; Foto solo el artista; Letra solo el título.
@@ -720,10 +720,23 @@ function confirmSolo(room, body) {
   const st = soloStatsFor(room, answerer);
   const choices = body.choices || {};
   const parts = r.quizParts && r.quizParts.length ? r.quizParts : PARTS;
+  // Marcado instantáneo (v8, nota de Luis: «que te marque si le atinaste
+  // o no»): el detalle de la calificación viaja en la RESPUESTA de este
+  // confirm — por parte: qué eligió el jugador, cuál era la correcta y si
+  // atinó — más las 4 opciones servidas de cada parte, para que el
+  // cliente pinte el quiz recién respondido (la elegida con ✓ verde o ✗
+  // roja, la correcta resaltada) y el flash «✅ ¡Correcto!» / «❌ Era: …».
+  // Antes de confirmar, el cliente jamás ve las correctas: este detalle
+  // solo existe tras calificar (requisito de Luis: el dato viene del
+  // servidor). Se captura ANTES de avanzar, porque endSong/finishPhase
+  // reemplazan la ronda.
+  const results = {};
+  const options = r.options ? { ...r.options } : null;
   let scored = 0;
   for (const part of parts) {
     st.attempted++;
     const ok = Boolean(r.correct) && choices[part] === r.correct[part];
+    results[part] = { chosen: choices[part] != null ? choices[part] : null, correct: r.correct ? r.correct[part] : null, ok };
     if (ok) {
       r.awarded[part] = answerer.id;
       answerer.points++;
@@ -743,12 +756,12 @@ function confirmSolo(room, body) {
     // El quiz estaba abierto cuando expiró el minuto: cuenta, y se cierra.
     finishPhase(room);
     if (announcement) room.announcement = announcement;
-    return { confirmed: true, scored, penalty: scored === 0, finished: true };
+    return { confirmed: true, scored, penalty: scored === 0, finished: true, results, options };
   }
   r.stage = "done";
   endSong(room);
   if (announcement) room.announcement = announcement;
-  return { confirmed: true, scored, penalty: scored === 0 };
+  return { confirmed: true, scored, penalty: scored === 0, results, options };
 }
 
 // ---------- Quiz Maratón (nota 8, con su corrección) ----------
@@ -1027,6 +1040,7 @@ export const actions = {
     }
 
     const parts = body.parts || {};
+    const awardedBefore = { title: r.awarded.title, artist: r.awarded.artist };
     let scored = 0;
     for (const part of PARTS) {
       if (parts[part] && !r.awarded[part]) {
@@ -1038,6 +1052,20 @@ export const actions = {
         }
       }
     }
+    // Marcado por partes en el anuncio (v8, nota de Luis: «que te marque
+    // si le atinaste o no»): tras calificar, el anuncio dice qué acertó y
+    // qué falló quien respondió — p. ej. «Ana: ✅ acertó título · ❌ falló
+    // artista» — y se queda leyéndose durante la pausa de «Continuar» en
+    // TODAS las pantallas. Solo cuentan las partes que estaban en juego
+    // para él: una parte ya adjudicada a otro antes de su turno no es ni
+    // acierto ni fallo suyo.
+    const PART_NAMES = { title: "título", artist: "artista" };
+    const marks = [];
+    for (const part of PARTS) {
+      if (!awardedBefore[part] && r.awarded[part] === answerer.id) marks.push(`✅ acertó ${PART_NAMES[part]}`);
+      else if (!awardedBefore[part] && !r.awarded[part]) marks.push(`❌ falló ${PART_NAMES[part]}`);
+    }
+    if (marks.length) room.announcement = `${answerer.name}: ${marks.join(" · ")}`;
     if (checkWin(room)) return { confirmed: true, scored };
 
     const remaining = PARTS.filter((part) => !r.awarded[part]);
@@ -1053,7 +1081,9 @@ export const actions = {
         if (answerer.id === room.kingId || answerer.id === room.challengerId) {
           room.duel.duelPoints[answerer.id] = Math.max(0, (room.duel.duelPoints[answerer.id] || 0) - 1);
         }
-        room.announcement = `¡${answerer.name} apretó y no supo! Pierde 1 punto.`;
+        // El anuncio por partes (v8) ya trae los dos fallos; se le suma
+        // la penalización. Sin marcas (defensivo), el texto de siempre.
+        room.announcement = marks.length ? `${room.announcement} · ¡Pierde 1 punto!` : `¡${answerer.name} apretó y no supo! Pierde 1 punto.`;
       }
       r.stage = "done";
       return { confirmed: true, scored, penalty: scored === 0, awaitingContinue: true };
@@ -1119,16 +1149,22 @@ export const actions = {
     const st = soloStatsFor(room, p);
     st.attempted++;
     const ok = typeof body.choice === "string" && r.correct && body.choice === r.correct[part];
+    // Marcado instantáneo (v8): la respuesta correcta viaja en la
+    // respuesta de este answer para que el cliente marque la opción
+    // tocada (✓/✗), resalte la correcta y enseñe «Era: …» en el flash.
+    // Antes de responder, el cliente no la conoce. Se captura ANTES de
+    // avanzar: loseMarathonLife/startQuestion reemplazan la pregunta.
+    const correctAnswer = r.correct ? r.correct[part] : null;
     if (ok) {
       p.points += 1; // en el maratón los puntos SON los aciertos
       st.correctTotal++;
       st.streak++;
       room.marathon.questionIndex++;
       startQuestion(room);
-      return { correct: true, lives: room.marathon.lives };
+      return { correct: true, correctAnswer, lives: room.marathon.lives };
     }
     const res = loseMarathonLife(room, p, "wrong");
-    return { correct: false, ...res };
+    return { correct: false, correctAnswer, ...res };
   },
 
   closeSong(room, body) {
