@@ -9,7 +9,7 @@ const audio = document.getElementById("audio");
 // SERVER_VERSION del servidor (src/game.js): se suben juntos en cada
 // despliegue. Si el servidor anuncia otra versión, este cliente está viejo
 // (caché del teléfono) y la app se recarga sola una vez (checkServerVersion).
-const CLIENT_VERSION = "v20261217-8";
+const CLIENT_VERSION = "v20261217-11";
 
 // ---------- storage blindado ----------
 // TODO acceso a localStorage va envuelto en try/catch: un webview que lanza
@@ -57,10 +57,11 @@ const SOLO_MS = 10000;
 // conservan y basta tocar Confirmar otra vez.
 let quizSending = false;
 let quizError = "";
-// Quiz Maratón: envío de la respuesta directa y reloj de timeout por pregunta.
-let mSending = false;
-let mError = "";
-let mTimeoutKey = ""; // pregunta ya reportada como timeout (una sola vez)
+// Carrera (Maratón grupal): envío de la respuesta directa y reloj de timeout por pregunta.
+let raceSending = false;
+let raceError = "";
+let raceTimeoutKey = ""; // pregunta ya reportada como timeout (una sola vez)
+let raceRolling = false; // el dado está girando (animación local mientras el servidor responde)
 // Simplificación de la entrada (2026-12-16): el inicio son 3 botones enormes y
 // las secciones de grupo/juez se despliegan solo al tocarlos.
 let homeSection = null; // null | "group" | "judge"
@@ -105,6 +106,11 @@ function screenSig() {
   if (!state) return "loading";
   const r = state.round;
   const rk = r ? [r.startedAt || "", r.stage || "", r.answererId || "", r.category || ""].join(":") : "-";
+  // Carrera (v10): el turno, la etapa, el dado y las posiciones cambian
+  // por EVENTOS (tirada, respuesta, expiración del servidor), nunca por
+  // reloj: son identidad de pantalla y deben disparar la reconstrucción.
+  const race = state.race;
+  const racek = race ? [race.turnId || "", race.stage || "", race.dice == null ? "-" : race.dice, (race.positions || []).map((p) => p.position).join(",")].join(":") : "";
   return [
     session.role,
     quickPrevia ? "previa" : "",
@@ -115,6 +121,7 @@ function screenSig() {
     state.playerCount || 0,
     session.playerToken ? "hp" : "",
     rk,
+    racek,
     state.winner || "",
   ].join("|");
 }
@@ -128,8 +135,9 @@ function uiSig() {
     quizKey + ":" + ["title", "artist"].map((p) => quizChoices[p] || "").join(","),
     quizSending ? "qs" : "",
     quizError || "",
-    mSending ? "ms" : "",
-    mError || "",
+    raceSending ? "ms" : "",
+    raceError || "",
+    raceRolling ? "dr" : "",
     homeSection || "",
   ].join("|");
 }
@@ -214,7 +222,7 @@ function shareLink() {
 // En la v4 NINGÚN fetch tenía timeout: si la red del iPhone dejaba una
 // petición colgada (ni resuelve ni rechaza — pasa con el webview al
 // pestañear la conexión), el envío del quiz quedaba en «Enviando…» para
-// siempre (quizSending/mSending clavados, botones muertos), y un /api/state
+// siempre (quizSending/raceSending clavados, botones muertos), y un /api/state
 // colgado mataba el polling SIN banner, porque el catch jamás corría: la
 // pantalla se congelaba con el servidor ya avanzado. Reproducido en el
 // harness con peticiones que nunca se asientan. Desde aquí TODA petición
@@ -322,7 +330,7 @@ async function fetchState() {
   // siempre aunque la sala sí se hubiera creado.
   try { handleAudio(); } catch { /* el audio nunca bloquea la pantalla */ }
   try { checkSoloClocks(); } catch { /* los relojes tampoco */ }
-  try { checkMarathonClock(); } catch { /* ni el del maratón */ }
+  try { checkRaceClock(); } catch { /* ni el de la carrera */ }
   // render() decide: si la firma cambió se construye la pantalla nueva
   // (SIEMPRE, haya foco en un input o no — el candado de iOS); si es la
   // misma pantalla, solo se actualizan en sitio los relojes y puntos.
@@ -345,10 +353,9 @@ let soloEndKey = ""; // la partida solo ya se cerró por fin del tiempo (una sol
 //    (el servidor califica ese quiz y cierra la partida ahí mismo). Como
 //    respaldo, el servidor también finaliza solo (nota 5).
 // 2) Canción muerta: la ronda "open" pasó de 10 s sin que nadie apretara.
-// El Maratón NO pasa por aquí: no tiene reloj total ni disco.
 function checkSoloClocks() {
   if (!session || session.role !== "host") return;
-  if (!state || state.mode !== "solo" || state.variant === "marathon" || state.phase !== "playing" || !state.round) return;
+  if (!state || state.mode !== "solo" || state.phase !== "playing" || !state.round) return;
   if (soloGameUp(state)) {
     if (state.round.stage !== "open") return; // quiz abierto: se cierra al confirmar
     const key = "end|" + state.code + "|" + state.startedAt;
@@ -366,7 +373,7 @@ function checkSoloClocks() {
 // (la guarda vive fuera del DOM: sobrevive a los re-render).
 function checkSoloTimeout() {
   if (!session || session.role !== "host") return;
-  if (!state || state.mode !== "solo" || state.variant === "marathon" || state.phase !== "playing" || !state.round) return;
+  if (!state || state.mode !== "solo" || state.phase !== "playing" || !state.round) return;
   const r = state.round;
   if (!soloExpired(r)) return;
   const key = state.code + "|" + r.startedAt;
@@ -379,22 +386,29 @@ function checkSoloTimeout() {
   api("/api/closeSong", { code: session.code, token: session.token }).then(() => fetchState()).catch(() => { if (soloCloseKey === key) soloCloseKey = ""; });
 }
 
-// Reloj del Quiz Maratón: cada pregunta vive 10 s; si nadie respondió, el
-// cliente que la está viendo (anfitrión o el propio jugador) reporta el
-// timeout UNA vez por pregunta y el servidor descuenta la vida y avanza.
-// El servidor ignora reportes de preguntas viejas (startedAt no coincide).
-function checkMarathonClock() {
-  if (!session || !state || state.mode !== "solo" || state.variant !== "marathon") return;
+// Reloj de la carrera (Maratón grupal): cada pregunta vive 10 s; si quien
+// tiene el turno no respondió, SU cliente reporta el timeout UNA vez por
+// pregunta y el turno pasa sin avance. El servidor también expira la
+// pregunta al leer el estado (expireRaceQuestionIfNeeded): si ya avanzó,
+// este reporte llega viejo y se ignora (startedAt no coincide). Solo
+// reporta el cliente de quien tiene el turno (jugador, o el anfitrión
+// cuando el turno es suyo en la pantalla principal).
+function checkRaceClock() {
+  if (!session || !state || state.mode !== "race") return;
   if (state.phase !== "playing" || !state.round || state.round.stage !== "open") return;
+  if (!state.race || state.race.stage !== "question") return;
   const r = state.round;
   if (!soloExpired(r)) return;
   const token = session.role === "player" ? session.token : session.playerToken;
   if (!token) return;
-  const key = state.code + "|m|" + r.startedAt;
-  if (mTimeoutKey === key) return;
-  mTimeoutKey = key;
+  // Solo reporta quien tiene el turno: el answerer de la pregunta.
+  const myId = session.role === "player" ? (state.me && state.me.id) : (state.playerView && state.playerView.me && state.playerView.me.id);
+  if (myId == null || r.answererId !== myId) return;
+  const key = state.code + "|r|" + r.startedAt;
+  if (raceTimeoutKey === key) return;
+  raceTimeoutKey = key;
   audio.pause();
-  api("/api/answer", { code: session.code, token, timeout: true, startedAt: r.startedAt }).then(() => fetchState()).catch(() => { if (mTimeoutKey === key) mTimeoutKey = ""; });
+  api("/api/answer", { code: session.code, token, timeout: true, startedAt: r.startedAt }).then(() => fetchState()).catch(() => { if (raceTimeoutKey === key) raceTimeoutKey = ""; });
 }
 
 // ---------- audio (solo suena en la pantalla principal) ----------
@@ -451,11 +465,17 @@ function wireAudioButtons() {
   const skip = document.getElementById("btn-audio-skip");
   if (skip) skip.onclick = async () => {
     // Salto por falla técnica: el servidor no castiga (ni puntos ni racha;
-    // en el maratón tampoco cuesta vida).
+    // en la carrera la pregunta se repone, sin avance ni pérdida de turno).
     try {
-      if (state && state.variant === "marathon" && state.round) {
-        const token = session.role === "player" ? session.token : session.playerToken;
-        await api("/api/answer", { code: session.code, token, techSkip: true, startedAt: state.round.startedAt });
+      if (state && state.mode === "race" && state.round) {
+        // Solo puede saltarla quien tiene el turno (en la pantalla
+        // principal, el anfitrión-jugador con su token de jugador); si el
+        // turno es de otro, el salto no es suyo y no se intenta.
+        const token = session.playerToken;
+        const epv = hostPv(state);
+        if (token && epv && epv.me && state.round.answererId === epv.me.id) {
+          await api("/api/answer", { code: session.code, token, techSkip: true, startedAt: state.round.startedAt });
+        }
       } else {
         await api("/api/closeSong", { code: session.code, token: session.token, techSkip: true });
       }
@@ -466,15 +486,16 @@ function wireAudioButtons() {
 }
 
 // Identidad de audio de la ronda: ÚNICA por ronda/pregunta. La v4 componía
-// la clave con el songNumber de duelo/solo — pero en el Maratón room.solo
-// es null y la clave quedaba IDÉNTICA para todas las preguntas de Escucha
-// (código|categoría|stage): la 2ª pregunta de Escucha nunca recibía src ni
-// play() y el silencio era determinista en cualquier navegador (probado
-// con el mock grabador: pregunta 4 y 7, cero asignaciones de src). El
-// startedAt de la ronda — que el servidor cambia en CADA ronda/pregunta —
-// hace la identidad inconfundible; se conserva el resto de la firma.
+// la clave con el songNumber de duelo/solo — pero en el viejo Quiz Maratón
+// room.solo era null y la clave quedaba IDÉNTICA para todas las preguntas
+// de Escucha (código|categoría|stage): la 2ª pregunta de Escucha nunca
+// recibía src ni play() y el silencio era determinista en cualquier
+// navegador (probado con el mock grabador: pregunta 4 y 7, cero
+// asignaciones de src). El startedAt de la ronda — que el servidor cambia
+// en CADA ronda/pregunta — hace la identidad inconfundible; se conserva
+// el resto de la firma (en la carrera entra su nº de pregunta).
 function roundAudioKey(r) {
-  return state.code + "|" + (r.startedAt || "") + "|" + (state.duel ? state.duel.songNumber : "") + "|" + (state.solo ? state.solo.songNumber : "") + "|" + (state.marathon ? state.marathon.questionNumber : "") + "|" + r.category + "|" + JSON.stringify(state.duel && state.duel.duelPoints) + "|" + r.stage;
+  return state.code + "|" + (r.startedAt || "") + "|" + (state.duel ? state.duel.songNumber : "") + "|" + (state.solo ? state.solo.songNumber : "") + "|" + (state.race ? state.race.questionNumber : "") + "|" + r.category + "|" + JSON.stringify(state.duel && state.duel.duelPoints) + "|" + r.stage;
 }
 // Arranque COMPLETO de la ronda: src nuevo + load() + play(), aunque la
 // firma «pareciera» la misma. La v4 asignaba el src y llamaba play() sin
@@ -494,7 +515,7 @@ function handleAudio() {
   const r = state.round;
   const key = roundAudioKey(r);
   if (r.category === "escucha" && r.stage === "open" && r.previewUrl) {
-    if (state.mode === "solo" && soloExpired(r)) {
+    if ((state.mode === "solo" || state.mode === "race") && soloExpired(r)) {
       audio.pause(); // el reto de escucha dura máximo 10 s, aunque el preview dure 30
     } else if (currentSongKey !== key) {
       startRoundAudio(r, key);
@@ -518,7 +539,7 @@ function ensureRoundAudio() {
     if (!session || session.role !== "host" || !state || !state.round) return;
     const r = state.round;
     if (r.category !== "escucha" || r.stage !== "open" || !r.previewUrl) return;
-    if (state.mode === "solo" && soloExpired(r)) return;
+    if ((state.mode === "solo" || state.mode === "race") && soloExpired(r)) return;
     const key = roundAudioKey(r);
     if (currentSongKey !== key || !audioReallyPlaying()) startRoundAudio(r, key);
   } catch { /* el audio nunca bloquea la pantalla ni el toque */ }
@@ -828,10 +849,13 @@ async function startQuickSolo(name) {
     entryDone(btn, "🎮 Jugar solo");
   }
 }
-// Pantalla previa: quién juega y la elección del Individual — dos botones
-// grandes y nada más (minimalista): «⏱️ 2 minutos» (la partida contra el
-// reloj) o «🏃 Maratón» (quiz sin fin, 3 vidas). Al empezar se pasan los
-// ids de la partida inmediata anterior para no repetir canciones (nota 9).
+// Pantalla previa: quién juega y el arranque del Individual — UN solo
+// botón grande (minimalista): «⏱️ 2 minutos», la partida contra el reloj.
+// El «🏃 Maratón» individual se quitó en la v10 por orden de Luis («Quita
+// esa opción en individual»): el Maratón ahora es la carrera grupal con
+// tablero y dado, y se elige al crear sala de grupo. Al empezar se pasan
+// los ids de la partida inmediata anterior para no repetir canciones
+// (nota 9).
 function renderPrevia() {
   const name = (session && session.name) || savedName();
   app.innerHTML = `
@@ -842,16 +866,15 @@ function renderPrevia() {
       <p class="instr">Juegas como <b>${esc(name)}</b></p>
       <p class="ask">¿Qué quieres jugar?</p>
       <button class="green big-btn" id="btn-quick-start">⏱️ 2 minutos</button>
-      <button class="green big-btn" id="btn-quick-marathon">🏃 Maratón</button>
     </div>
     <p class="center"><button class="linkish" id="btn-quick-leave">Salir</button></p>`;
-  const startPreviaGame = async (variant, btnId, label) => {
+  const startPreviaGame = async (btnId, label) => {
     const btn = document.getElementById(btnId);
     clearEntryError();
     entryProgress(btn, "Preparando…");
     armEntryWatchdog(btn, label);
     try {
-      await api("/api/start", { code: session.code, hostToken: session.token, variant, excludeIds: lastGameSongIds() }, 30000);
+      await api("/api/start", { code: session.code, hostToken: session.token, excludeIds: lastGameSongIds() }, 30000);
       disarmEntryWatchdog();
       clearEntryError();
       quickPrevia = false;
@@ -862,8 +885,7 @@ function renderPrevia() {
       entryDone(btn, label);
     }
   };
-  document.getElementById("btn-quick-start").onclick = () => startPreviaGame("timed", "btn-quick-start", "⏱️ 2 minutos");
-  document.getElementById("btn-quick-marathon").onclick = () => startPreviaGame("marathon", "btn-quick-marathon", "🏃 Maratón");
+  document.getElementById("btn-quick-start").onclick = () => startPreviaGame("btn-quick-start", "⏱️ 2 minutos");
   document.getElementById("btn-quick-leave").onclick = () => { quickPrevia = false; session = null; saveSession(); clearInterval(pollTimer); audio.pause(); renderHome(); };
   wireEntryRetry();
 }
@@ -891,12 +913,21 @@ async function loadRecords() {
     if (!r.ok) throw new Error("records");
     const rec = await r.json();
     checkServerVersion(rec && rec.serverVersion);
-    if (!rec.bestStreak && !rec.mostCorrect && !rec.mostMarathon) { write(empty); return; }
-    const row = (label, e, fmt) => e ? `<p>${label}: <b>${fmt ? fmt(e.value) : e.value}</b> — ${esc(e.name)}</p>` : `<p>${label}: todavía nadie</p>`;
+    // La línea de maratón ya NO se despliega (v10): el Maratón individual
+    // desapareció y su récord (mostMarathon) queda guardado en el salón,
+    // sin uso ni despliegue. Desde la v11 cada categoría muestra su TOP 3
+    // por jugador (posición, marca y nombre, renglones compactos); si un
+    // servidor viejo no trajera las listas, se cae al campeón de siempre.
+    const rowsFor = (list, single) => (Array.isArray(list) && list.length ? list.slice(0, 3) : (single ? [single] : []));
+    const streakRows = rowsFor(rec.topStreak, rec.bestStreak);
+    const correctRows = rowsFor(rec.topCorrect, rec.mostCorrect);
+    if (!streakRows.length && !correctRows.length) { write(empty); return; }
+    const cat = (label, rows) => rows.length
+      ? `<p>${label}:</p>` + rows.map((e, i) => `<p>${i + 1}. <b>${e.value}</b> — ${esc(e.name)}</p>`).join("")
+      : `<p>${label}: todavía nadie</p>`;
     write(`<h2>🏆 Récords — Individual</h2>` +
-      row("🔥 Racha más larga de aciertos seguidos", rec.bestStreak) +
-      row("🎯 Más aciertos en una partida", rec.mostCorrect) +
-      row("🏃 Más aciertos en un maratón", rec.mostMarathon));
+      cat("🔥 Racha más larga de aciertos seguidos", streakRows) +
+      cat("🎯 Más aciertos en una partida", correctRows));
   } catch { write(empty); }
 }
 
@@ -937,7 +968,11 @@ function helpAudioHtml() {
 
 function challengeHtml(r, isHost) {
   if (!r) return "";
-  const solo = Boolean(state && state.mode === "solo");
+  // «solo» aquí = reto cronometrado de 10 s con expiración propia: la
+  // partida individual Y la pregunta del turno en la carrera (v10) — en
+  // ambas el cuerpo del reto se oculta al vencer los 10 s y NO hay botón
+  // de ayuda de audio (rompería el reto).
+  const solo = Boolean(state && (state.mode === "solo" || state.mode === "race"));
   const expired = solo && soloExpired(r);
   let inner = `<div class="cat">${r.category === "escucha" ? "🎵 ESCUCHA" : r.category === "letra" ? "✍️ LETRA" : "📸 FOTO"}</div>`;
   if (solo && r.stage === "open") {
@@ -994,7 +1029,6 @@ function canBuzz(pv) {
   if (!pv || !pv.round || pv.phase !== "playing" || !pv.me) return false;
   const r = pv.round, me = pv.me;
   if (pv.mode === "solo") {
-    if (pv.variant === "marathon") return false; // el maratón no tiene disco
     // Solo se puede apretar DENTRO de los 10 s de exposición y de los 2 minutos.
     return r.stage === "open" && !soloExpired(r) && !soloGameUp(pv);
   }
@@ -1011,21 +1045,27 @@ function canBuzz(pv) {
 // pastillas FIJAS (position: fixed, pointer-events: none para no estorbar
 // ningún toque), visibles siempre — también con el quiz abierto y aunque
 // la página tuviera scroll: arriba a la derecha el contador general del
-// modo (timed: el reloj de los 2:00; maratón: vidas + nº de pregunta) y
-// abajo a la izquierda los puntos propios (maratón: los aciertos).
+// modo (timed: el reloj de los 2:00; carrera: mi casilla de 30) y
+// abajo a la izquierda los puntos propios (carrera: de quién es el turno).
 // tickUpdate los actualiza EN SITIO, sin reconstruir la pantalla.
 function hudTexts(pv) {
   if (!pv) return null;
   if (pv.mode === "solo") {
-    if (pv.variant === "marathon") {
-      const m = pv.marathon || { lives: 3, questionNumber: 1 };
-      const hearts = "❤️".repeat(Math.max(0, m.lives)) + "🖤".repeat(Math.max(0, 3 - m.lives));
-      return { clock: `${hearts} · P${m.questionNumber}`, points: pv.me ? `✅ ${pv.me.points} aciertos` : "" };
-    }
     if (pv.solo && pv.solo.endsAt) {
       return { clock: "⏱️ " + fmtTime(Math.max(0, pv.solo.endsAt - Date.now())), points: pv.me ? `⭐ ${pv.me.points} pts` : "" };
     }
     return null;
+  }
+  // Carrera / Maratón grupal (v10): arriba a la derecha, MI casilla de la
+  // meta de 30; abajo a la izquierda, de quién es el turno (o mi avance si
+  // el turno es mío, que ya va arriba: ahí va el dado en juego).
+  if (pv.mode === "race") {
+    const race = pv.race;
+    if (!race) return null;
+    const mine = pv.me ? (race.positions || []).find((p) => p.id === pv.me.id) : null;
+    const myPos = mine ? mine.position : 0;
+    const turnTxt = race.turnId && pv.me && race.turnId === pv.me.id ? "🎲 ¡Tu turno!" : `🎲 Turno de ${race.turnName || "…"}`;
+    return { clock: `🏃 ${myPos}/${race.goal}`, points: turnTxt };
   }
   // Duelos (v7): el HUD de las esquinas también manda aquí — arriba a la
   // derecha el marcador de la batalla y el nº de canción; abajo a la
@@ -1105,7 +1145,7 @@ function discHtml(pv) {
 // DOM) para sobrevivir al render. El panel lleva id="quiz-panel": al
 // aparecer tras el buzz, la pantalla baja sola hasta él (nota 2).
 function quizPanelHtml(pv) {
-  if (!pv || pv.mode !== "solo" || pv.variant === "marathon" || !pv.round || !pv.round.options || pv.round.stage !== "answer" || !pv.me || pv.round.answererId !== pv.me.id) return "";
+  if (!pv || pv.mode !== "solo" || !pv.round || !pv.round.options || pv.round.stage !== "answer" || !pv.me || pv.round.answererId !== pv.me.id) return "";
   const key = "q" + pv.round.startedAt;
   if (quizKey !== key) { quizKey = key; quizChoices = {}; quizError = ""; }
   const labels = { title: "🎵 Título", artist: "🎤 Artista" };
@@ -1155,7 +1195,7 @@ function wireQuiz(token) {
 // ---------- marcado instantáneo de la calificación (v8) ----------
 // Nota de Luis jugando la v7: «Cada vez que sea un acertado debería de
 // salir algo también cuando es erróneo… que te marque si le atinaste o
-// no… algo rápido». Al confirmar (solo timed) o al responder (maratón),
+// no… algo rápido». Al confirmar (solo timed) o al responder (carrera),
 // el servidor devuelve el detalle de la calificación y el cliente pinta
 // un FLASH grande y breve (~1.4 s): el quiz recién respondido con cada
 // opción elegida marcada ✓ verde o ✗ roja y la correcta resaltada, bajo
@@ -1235,83 +1275,156 @@ function showSoloFlash(res) {
   }
   showGradeFlash(`<div class="gf-card"><div class="gf-head ${headCls}">${head}</div><div class="gf-sub">${sub}</div>${body}</div>`);
 }
-// Flash del maratón: una sola pregunta — la opción tocada, la correcta
-// que devuelve el servidor en correctAnswer y las 4 opciones en pantalla.
-function showMarathonFlash(res, chosen, options) {
+// Flash de la carrera: una sola pregunta — la opción tocada, la correcta
+// que devuelve el servidor en correctAnswer y las 4 opciones en pantalla;
+// al acertar, el avance es el dado que salió (lo trae la respuesta).
+function showRaceFlash(res, chosen, options) {
   if (!res || typeof res.correct !== "boolean") return;
   const correct = typeof res.correctAnswer === "string" ? res.correctAnswer : (res.correct ? chosen : null);
   const head = res.correct ? "✅ ¡Correcto!" : "❌ ¡No era!";
-  const sub = res.correct ? "+1 punto" : `Era: <b>${esc(correct || "")}</b>`;
+  const sub = res.correct ? `Avanza <b>${res.dice || ""}</b> casilla${res.dice === 1 ? "" : "s"} 🎉` : `Era: <b>${esc(correct || "")}</b>`;
   showGradeFlash(`<div class="gf-card"><div class="gf-head ${res.correct ? "ok" : "bad"}">${head}</div><div class="gf-sub">${sub}</div><div class="gf-opts">${gfOptsHtml(options, chosen, correct)}</div></div>`);
 }
 
-// ---------- Quiz Maratón (cliente) ----------
-// Sin disco ni pasos: la pregunta y sus 4 opciones están en pantalla desde
-// que la pregunta abre; tocar una opción ES la respuesta (una sola por
-// pregunta). El material (audio/letra/foto) lo pinta challengeHtml arriba.
-function marathonInfoHtml(pv) {
-  const m = pv.marathon || { lives: 3, questionNumber: 1 };
-  const hearts = "❤️".repeat(Math.max(0, m.lives)) + "🖤".repeat(Math.max(0, 3 - m.lives));
-  const pts = pv.me ? pv.me.points : 0;
-  return `<p class="center" id="m-info">${hearts} · ✅ <b>${pts}</b> aciertos · Pregunta ${m.questionNumber}</p>`;
+// ---------- Maratón grupal: carrera con tablero y dado (cliente, v10) ----------
+// Turnos rotativos en orden de entrada. En su turno, el jugador toca el
+// dado digital 🎲 (el número 1–6 lo genera el SERVIDOR) y enseguida le
+// cae UNA pregunta suelta formato quiz: el material lo pinta
+// challengeHtml (el audio suena en la pantalla principal) y las 4
+// opciones van SOLO en su teléfono. Los demás ven «respondiendo…» sin
+// respuestas. Si acierta, su ficha avanza las casillas del dado; si
+// falla o se le acaba el tiempo, se queda. Meta: casilla 30.
+const RACE_COLORS = ["#31bfff", "#ff5d8f", "#ffd23f", "#3ddc84", "#b388ff", "#ff8a5c", "#4dd0e1", "#f48fb1"];
+function raceColor(pv, id) {
+  const idx = pv && pv.race && pv.race.positions ? pv.race.positions.findIndex((p) => p.id === id) : -1;
+  return RACE_COLORS[(idx < 0 ? 0 : idx) % RACE_COLORS.length];
 }
-function marathonPanelHtml(pv) {
-  if (!pv || pv.mode !== "solo" || pv.variant !== "marathon" || !pv.round || !pv.round.options || pv.round.stage !== "open" || !pv.me) return "";
+// Tira compacta de posiciones para los TELÉFONOS: una línea por jugador
+// (ficha de color + nombre + casilla), el del turno marcado. Cabe en la
+// pantalla única sin scroll (regla v7): es una tira, no el tablero.
+function raceStripHtml(pv) {
+  if (!pv || !pv.race) return "";
+  const sorted = [...pv.race.positions].sort((a, b) => b.position - a.position);
+  return `<div class="race-strip">` + sorted.map((p) =>
+    `<span class="race-chip${pv.race.turnId === p.id ? " turn" : ""}"><span class="race-dot" style="background:${raceColor(pv, p.id)}"></span>${esc(p.name)} · <b>${p.position}</b>/${pv.race.goal}</span>`).join("") + `</div>`;
+}
+// Tablero COMPLETO de 30 casillas para la pantalla principal: cada
+// casilla con las fichas (inicial de color) de quienes van en ella.
+function raceBoardHtml(st) {
+  if (!st || !st.race) return "";
+  const cells = [];
+  for (let n = 1; n <= st.race.goal; n++) {
+    const here = st.race.positions.filter((p) => p.position === n);
+    cells.push(`<div class="race-cell${n === st.race.goal ? " goal" : ""}"><span class="race-cell-num">${n}</span>${here.map((p) => `<span class="race-token" style="background:${raceColor(st, p.id)}" title="${esc(p.name)}">${esc((p.name || "?").slice(0, 1).toUpperCase())}</span>`).join("")}</div>`);
+  }
+  const atStart = st.race.positions.filter((p) => p.position === 0);
+  const start = `<div class="race-cell start"><span class="race-cell-num">Salida</span>${atStart.map((p) => `<span class="race-token" style="background:${raceColor(st, p.id)}" title="${esc(p.name)}">${esc((p.name || "?").slice(0, 1).toUpperCase())}</span>`).join("")}</div>`;
+  return `<div class="card"><h2>🏃 Tablero — meta: casilla ${st.race.goal}</h2><div class="race-board">${start}${cells.join("")}</div></div>`;
+}
+// Zona del turno en la vista de un jugador (o del anfitrión-jugador vía
+// su vista efectiva): el dado si el turno es suyo y toca tirar; la
+// pregunta si ya tiró; el aviso de espera si el turno es de otro.
+function raceTurnHtml(pv) {
+  if (!pv || pv.mode !== "race" || !pv.race || pv.phase !== "playing") return "";
+  const race = pv.race;
+  const myTurn = Boolean(pv.me) && race.turnId === pv.me.id;
+  if (race.stage === "dice") {
+    if (myTurn) {
+      return `<div class="card center turn-card"><p class="instr">🎲 ¡Tu turno, ${esc(pv.me.name)}!</p><button class="dice-btn${raceRolling ? " rolling" : ""}" id="btn-dice" ${raceRolling ? "disabled" : ""}>🎲</button><p class="instr">Toca el dado: si aciertas la pregunta, avanzas lo que salga.</p></div>`;
+    }
+    return `<div class="card center turn-card"><p class="instr">🎲 Turno de <b>${esc(race.turnName || "")}</b> — esperando su tirada…</p></div>`;
+  }
+  // stage "question": la pregunta viva la pinta challengeHtml y su panel
+  // de opciones (racePanelHtml) solo llega a quien tiene el turno.
+  if (!myTurn) {
+    return `<div class="card center turn-card"><p class="instr">🎲 ${esc(race.turnName || "")} sacó un <b>${race.dice}</b> y está respondiendo…</p></div>`;
+  }
+  return `<div class="card center turn-card"><p class="instr">🎲 Sacaste un <b>${race.dice}</b>: responde bien y avanzas ${race.dice} casilla${race.dice === 1 ? "" : "s"}.</p></div>`;
+}
+// Panel de opciones de la pregunta del turno: SOLO lo trae la vista de
+// quien responde (el servidor no manda las opciones a nadie más).
+function racePanelHtml(pv) {
+  if (!pv || pv.mode !== "race" || !pv.round || !pv.round.options || pv.round.stage !== "open" || !pv.me) return "";
   const part = pv.round.ask;
   const opts = (part && pv.round.options[part]) || [];
   if (!opts.length) return "";
   const label = part === "artist" ? "🎤 ¿Quién la canta?" : "🎵 ¿Cómo se llama la canción?";
   let html = `<div class="card" id="m-panel"><p class="quiz-label">${label}</p><div class="part-btns">` +
-    opts.map((o) => `<button class="part-btn m-opt" data-opt="${esc(o)}" ${mSending ? "disabled" : ""}>${esc(o)}</button>`).join("") + `</div>`;
-  if (mError) html += `<div class="announce">${esc(mError)}</div>`;
+    opts.map((o) => `<button class="part-btn m-opt" data-opt="${esc(o)}" ${raceSending ? "disabled" : ""}>${esc(o)}</button>`).join("") + `</div>`;
+  if (raceError) html += `<div class="announce">${esc(raceError)}</div>`;
   html += `</div>`;
   return html;
 }
-function wireMarathon(token) {
+function wireRace(token) {
+  const dice = document.getElementById("btn-dice");
+  if (dice) dice.onclick = async () => {
+    if (raceRolling) return;
+    // Animación de giro LOCAL mientras el servidor genera el número: el
+    // valor que manda es el de la respuesta (y el del estado que sigue).
+    raceRolling = true;
+    render();
+    try {
+      await api("/api/rollDice", { code: session.code, token });
+    } catch (e) {
+      raceError = "No se pudo tirar el dado (" + errMsg(e) + "). Tócalo otra vez.";
+    }
+    raceRolling = false;
+    render();
+    fetchState();
+  };
   app.querySelectorAll(".m-opt").forEach((b) => {
     b.onclick = async () => {
-      if (mSending) return;
+      if (raceSending) return;
       // Para el flash de calificación (v8): la opción tocada y las 4 que
       // había en pantalla se capturan ANTES de enviar — al volver la
-      // respuesta, la pregunta ya avanzó en el servidor.
+      // respuesta, el turno ya avanzó en el servidor.
       const chosen = b.dataset.opt;
       const allOpts = [...app.querySelectorAll(".m-opt")].map((x) => x.dataset.opt);
-      mSending = true;
-      mError = "";
+      raceSending = true;
+      raceError = "";
       render();
       try {
         const res = await api("/api/answer", { code: session.code, token, choice: chosen, startedAt: state && state.round ? state.round.startedAt : undefined });
-        mSending = false;
+        raceSending = false;
         // Un reporte ignorado (pregunta vieja) no pinta flash: no calificó nada.
-        if (res && !res.ignored) showMarathonFlash(res, chosen, allOpts);
+        if (res && !res.ignored) showRaceFlash(res, chosen, allOpts);
         render(); // las opciones se rehabilitan YA, sin esperar al siguiente estado
         fetchState();
       } catch (e) {
-        mSending = false;
-        mError = "No se pudo enviar (" + errMsg(e) + "). Toca tu respuesta otra vez.";
+        raceSending = false;
+        raceError = "No se pudo enviar (" + errMsg(e) + "). Toca tu respuesta otra vez.";
         render();
       }
     };
   });
 }
+// Pantalla final de la carrera: el ganador en grande y las posiciones
+// finales en orden (la meta es la casilla 30; quien la pasó, ganó).
+function raceFinalHtml(st) {
+  const race = st.race;
+  const sorted = race ? [...race.positions].sort((a, b) => b.position - a.position) : [];
+  const rows = sorted.map((p, i) => `<p class="instr">${i === 0 ? "🏆" : "·"} <b>${esc(p.name)}</b> — casilla <b>${p.position}</b></p>`).join("");
+  return `<div class="card center"><h2>🏆 ¡${esc(st.winner || "")} ganó el Maratón!</h2>${rows}<p class="version">${CLIENT_VERSION}</p></div>`;
+}
 
-// Pantalla final del modo solo: en el timed se acabaron los 2 minutos; en
-// el maratón se acabaron las 3 vidas. Marcador: respuestas correctas X de Y
-// intentadas (por pregunta) y puntos logrados (en el maratón, los aciertos).
+// Pantalla final del modo solo: se acabaron los 2 minutos. Marcador:
+// respuestas correctas X de Y intentadas (por pregunta) y puntos.
 function newRecordsHtml(st) {
   if (!st.newRecords || !st.newRecords.length) return "";
   let items = "";
   for (const r of st.newRecords) {
-    if (r.type === "streak") items += `<p>🔥 ¡Nuevo récord de racha: <b>${r.value}</b> aciertos seguidos!</p>`;
-    if (r.type === "game" && r.mostCorrect != null) items += `<p>🎯 ¡Nuevo récord de aciertos en una partida: <b>${r.mostCorrect}</b>!</p>`;
-    if (r.type === "marathonGame" && r.mostMarathon != null) items += `<p>🏃 ¡Nuevo récord de aciertos en un maratón: <b>${r.mostMarathon}</b>!</p>`;
+    if (r.type === "streak") items += r.rank > 0
+      ? `<p>🔥 ¡Entraste al Top 3 de racha (#${r.rank + 1}) con <b>${r.value}</b> aciertos seguidos!</p>`
+      : `<p>🔥 ¡Nuevo récord de racha: <b>${r.value}</b> aciertos seguidos!</p>`;
+    if (r.type === "game" && r.mostCorrect != null) items += r.rank > 0
+      ? `<p>🎯 ¡Entraste al Top 3 de aciertos (#${r.rank + 1}) con <b>${r.mostCorrect}</b> en una partida!</p>`
+      : `<p>🎯 ¡Nuevo récord de aciertos en una partida: <b>${r.mostCorrect}</b>!</p>`;
   }
   return items ? `<div class="card center"><h2>🏆 ¡Implantaste un récord!</h2>${items}</div>` : "";
 }
 // Corona chistosa de la pantalla final (feature aprobada por Luis,
-// 2026-12-17): según los ACIERTOS propios de la partida — en el timed,
-// los de la partida de 2 minutos; en el maratón, los del maratón. La
-// escalera es exacta, con sus frases; los bordes los prueba la suite.
+// 2026-12-17): según los ACIERTOS propios de la partida de 2 minutos.
+// La escalera es exacta, con sus frases; los bordes los prueba la suite.
 function soloCrown(correct) {
   const n = typeof correct === "number" ? correct : 0;
   if (n <= 0) return { emoji: "🎤", title: "Apenas Daddy Yankee", line: "Sabes que la música existe… y ya." };
@@ -1331,7 +1444,7 @@ function finishedSoloHtml(st) {
   } else {
     lines = res.map((m) => `<p class="instr">${esc(m.name)}: ✅ <b>${m.correct}</b> de <b>${m.attempted}</b> · ⭐ <b>${m.points}</b></p>`).join("");
   }
-  const title = st.variant === "marathon" ? "🏃 ¡Fin del maratón!" : "⏰ ¡Tiempo!";
+  const title = "⏰ ¡Tiempo!";
   // La corona va junto al resultado, en grande: en la vista de jugador el
   // resultado propio sale de st.me; en la combinada (anfitrión), del «me»
   // de la vista efectiva; con un solo jugador no hay ambigüedad posible.
@@ -1372,18 +1485,22 @@ function renderPlayer() {
   // durante el juego los puntos van en el HUD fijo de la esquina (v7) —
   // en flujo aparecían TRES veces (gigante + tabla + HUD) y la pila se
   // salía de la pantalla del teléfono.
-  if (pv.phase !== "playing") html += `<div class="mypoints"><div class="num" id="my-points-num">${me.points}</div><div class="lbl" id="my-points-lbl">${pv.mode === "solo" ? "puntos" : `puntos · Te faltan ${me.toWin} para ganar`}</div></div>`;
+  // En la carrera no hay puntos: la posición ES el marcador (la final la
+  // pinta raceFinalHtml y durante el juego manda el HUD y la tira).
+  if (pv.phase !== "playing" && pv.mode !== "race") html += `<div class="mypoints"><div class="num" id="my-points-num">${me.points}</div><div class="lbl" id="my-points-lbl">${pv.mode === "solo" ? "puntos" : `puntos · Te faltan ${me.toWin} para ganar`}</div></div>`;
   if (pv.phase === "lobby") {
-    html += `<div class="card center"><h2>Ya estás dentro ✅</h2><p>La partida la empieza el anfitrión desde la pantalla principal.</p><p>Jugadores en la sala: <b>${pv.playerCount}</b></p></div>`;
+    html += `<div class="card center"><h2>Ya estás dentro ✅</h2><p>La partida la empieza el anfitrión desde la pantalla principal.</p><p>Jugadores en la sala: <b>${pv.playerCount}</b></p>${pv.mode === "race" ? `<p>🏃 Esta sala es un <b>Maratón</b>: carrera a la casilla 30 con dado y preguntas.</p>` : ""}</div>`;
   } else if (pv.phase === "finished") {
-    html += pv.mode === "solo" ? finishedSoloHtml(pv) : `<div class="card center"><h2>🏆 Ganó ${esc(pv.winner || "")}</h2><p class="version">${CLIENT_VERSION}</p></div>`;
+    html += pv.mode === "solo" ? finishedSoloHtml(pv) : pv.mode === "race" ? raceFinalHtml(pv) : `<div class="card center"><h2>🏆 Ganó ${esc(pv.winner || "")}</h2><p class="version">${CLIENT_VERSION}</p></div>`;
     html += `<div class="card center"><button class="secondary" id="btn-leave">Salir</button></div>`;
-  } else if (pv.mode === "solo" && pv.variant === "marathon") {
-    // Quiz Maratón: sin reloj total y sin disco — la pregunta con su
-    // material y sus opciones. Vidas y aciertos viven en el HUD fijo
-    // (la línea en flujo de marathonInfoHtml duplicaba el HUD: fuera, v7).
-    html += challengeHtml(pv.round, false);
-    html += marathonPanelHtml(pv);
+  } else if (pv.mode === "race") {
+    // Carrera: la tira compacta de posiciones, la zona del turno (dado o
+    // «respondiendo…») y, con la pregunta viva, su material y — solo en
+    // el teléfono de quien responde — las 4 opciones.
+    html += raceStripHtml(pv);
+    html += raceTurnHtml(pv);
+    if (pv.round) html += challengeHtml(pv.round, false);
+    html += racePanelHtml(pv);
   } else {
     // Durante la partida, lo esencial y en grande: el reto, el disco y el
     // quiz. El reloj de los 2 minutos y la línea de batalla viven en el
@@ -1412,7 +1529,7 @@ function renderPlayer() {
   if (pv.phase === "playing" && pv.mode !== "solo" && pv.round && pv.round.stage === "done" && pv.me && pv.round.firstBuzzerId === pv.me.id) {
     html += `<div class="card center">${continueBtnHtml()}</div>`;
   }
-  if (pv.phase !== "playing") html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(pv.standings, pv.mode)}</div>`;
+  if (pv.phase !== "playing" && pv.mode !== "race") html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(pv.standings, pv.mode)}</div>`;
   if (pv.phase !== "finished") html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
   app.innerHTML = html;
   const leave = document.getElementById("btn-leave");
@@ -1420,7 +1537,7 @@ function renderPlayer() {
   const disc = document.getElementById("disc");
   if (disc) disc.onclick = async () => { try { await api("/api/buzz", { code: session.code, token: session.token }); fetchState(); } catch (e) { alert(e.message); } };
   wireQuiz(session.token);
-  wireMarathon(session.token);
+  wireRace(session.token);
   wireContinue(session.token);
   wireAudioButtons();
   const rev = document.getElementById("btn-reveal");
@@ -1438,6 +1555,19 @@ function renderJudge() {
   let html = `<h1>Music <span class="gold">King</span> 👑</h1><p class="sub">Vista del juez ⚖️ · Sala ${esc(st.code)}</p>`;
   html += entrySlotHtml();
   if (st.announcement) html += `<div class="announce">${esc(st.announcement)}</div>`;
+  if (st.mode === "race") {
+    // La carrera NO lleva juez (v10): la máquina califica las preguntas.
+    // Esta vista solo mira — el tablero y, al final, el resultado — y ni
+    // siquiera el rol juez recibe las respuestas en este modo.
+    if (st.phase === "lobby") html += `<div class="card center"><h2>Sala en espera</h2><p>Jugadores: <b>${st.playerCount}</b>. El anfitrión empieza la partida.</p></div>`;
+    else if (st.phase === "finished") html += raceFinalHtml(st);
+    else { html += raceBoardHtml(st); if (st.round) html += challengeHtml(st.round, false); }
+    html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
+    app.innerHTML = html;
+    const leaveRace = document.getElementById("btn-leave");
+    if (leaveRace) leaveRace.onclick = () => { session = null; saveSession(); clearInterval(pollTimer); renderHome(); };
+    return;
+  }
   if (st.phase === "lobby") html += `<div class="card center"><h2>Sala en espera</h2><p>Jugadores: <b>${st.playerCount}</b>. El anfitrión empieza la partida.</p></div>`;
   else if (st.phase === "finished") html += `<div class="card center"><h2>🏆 Ganó ${esc(st.winner || "")}</h2><p class="version">${CLIENT_VERSION}</p></div><div class="card center"><button class="secondary" id="btn-leave">Salir</button></div>`;
   else {
@@ -1518,7 +1648,7 @@ function hostPv(st) {
   return {
     code: st.code, phase: st.phase, mode: st.mode, variant: st.variant,
     announcement: st.announcement, playerCount: st.playerCount, winner: st.winner,
-    standings: st.standings, solo: st.solo, marathon: st.marathon, duel: st.duel,
+    standings: st.standings, solo: st.solo, race: st.race, duel: st.duel,
     round: st.round,
     me: { id: me.id, name: me.name, points: me.points, toWin: me.toWin, status: me.status },
     _synth: true,
@@ -1547,9 +1677,11 @@ function renderHost() {
       <h2>Modo de juego</h2>
       <button id="btn-mode-judge" class="${st.mode === "judge" ? "" : "secondary"}">Con juez ⚖️</button>
       <button id="btn-mode-nojudge" class="${st.mode === "nojudge" ? "" : "secondary"}">Jugar sin juez (entre dos)</button>
+      <button id="btn-mode-race" class="${st.mode === "race" ? "" : "secondary"}">🏃 Maratón (carrera con dado)</button>
       <button id="btn-mode-solo" class="${st.mode === "solo" ? "" : "secondary"}">Individual ⏱️ (reto de tiempo)</button>
       ${st.mode === "nojudge" ? `<p>Entre dos no hay robo: lo que no sepas se pierde. Y si aprietas y no aciertas nada, <b>pierdes 1 punto</b>.</p>` : ""}
-      ${st.mode === "solo" ? `<p>Individual: la partida contra el reloj dura <b>2 minutos</b> en total (también está el 🏃 Maratón, sin reloj y con 3 vidas, que se elige desde el camino rápido «Jugar solo»). Cada reto (audio, letra o foto) se ve/escucha <b>solo 10 segundos</b>; aprieta el disco a tiempo y responde la opción múltiple (Escucha pregunta título y artista; Letra, solo el título; Foto, solo el artista). Gana quien haga más respuestas correctas en los 2 minutos.</p>` : ""}
+      ${st.mode === "race" ? `<p>🏃 <b>Maratón:</b> carrera en un tablero de <b>30 casillas</b>. Por turnos, cada quien tira el <b>dado 🎲</b> y responde una pregunta: si acierta, avanza lo que salió; si falla, se queda. El primero en llegar a la casilla 30 gana. Sin juez.</p>` : ""}
+      ${st.mode === "solo" ? `<p>Individual: la partida contra el reloj dura <b>2 minutos</b> en total. Cada reto (audio, letra o foto) se ve/escucha <b>solo 10 segundos</b>; aprieta el disco a tiempo y responde la opción múltiple (Escucha pregunta título y artista; Letra, solo el título; Foto, solo el artista). Gana quien haga más respuestas correctas en los 2 minutos.</p>` : ""}
     </div>
     <div class="card center"><h2>Invita con el link</h2><p class="share-link">${esc(shareLink())}</p><button id="btn-share">📲 Compartir sala</button><button class="secondary" id="btn-share-wa">💬 WhatsApp</button></div>`;
     if (!session.playerToken) {
@@ -1560,16 +1692,23 @@ function renderHost() {
       const pv = st.playerView;
       html += `<div class="card center"><p>✅ Tú también juegas desde esta pantalla${pv && pv.me ? `, como <b>${esc(pv.me.name)}</b> — llevas <b>${pv.me.points}</b> puntos` : ""}.</p></div>`;
     }
-    html += `<button id="btn-start" class="green" ${st.playerCount < minPlayers ? "disabled" : ""}>${st.mode === "solo" ? "¡A jugar! 🎲 Primera canción" : "¡A jugar! 🎲 Sorteo y primer duelo"}</button>`;
+    html += `<button id="btn-start" class="green" ${st.playerCount < minPlayers ? "disabled" : ""}>${st.mode === "solo" ? "¡A jugar! 🎲 Primera canción" : st.mode === "race" ? "¡A jugar! 🏃 ¡A correr!" : "¡A jugar! 🎲 Sorteo y primer duelo"}</button>`;
   } else if (st.phase === "finished") {
-    html += st.mode === "solo" ? finishedSoloHtml(st) : `<div class="card center"><h2>🏆 ¡${esc(st.winner || "")} es el Music King!</h2><p class="version">${CLIENT_VERSION}</p></div>`;
+    html += st.mode === "solo" ? finishedSoloHtml(st) : st.mode === "race" ? raceFinalHtml(st) + raceBoardHtml(st) : `<div class="card center"><h2>🏆 ¡${esc(st.winner || "")} es el Music King!</h2><p class="version">${CLIENT_VERSION}</p></div>`;
     html += `<div class="card center"><button class="green" id="btn-again">${st.mode === "solo" ? "🔁 Volver a intentarlo" : "🔁 Otra partida"}</button><button class="secondary" id="btn-leave">Salir</button></div>`;
-  } else if (st.mode === "solo" && st.variant === "marathon") {
-    // Quiz Maratón en la pantalla principal: el material suena/se ve aquí y
-    // las opciones llegan por la vista de jugador (sin disco). Vidas y
-    // aciertos viven en el HUD fijo (sin línea en flujo que lo duplique).
-    html += challengeHtml(st.round, true);
-    if (epv) html += marathonPanelHtml(epv);
+  } else if (st.mode === "race") {
+    // Carrera en la pantalla principal: el TABLERO COMPLETO de 30
+    // casillas con las fichas, el material de la pregunta (el audio suena
+    // aquí) y la zona del turno. Si el anfitrión también juega, su dado y
+    // sus opciones llegan por su vista efectiva (epv), como en el solo.
+    html += raceBoardHtml(st);
+    if (st.round) html += challengeHtml(st.round, true);
+    if (session.playerToken && epv && epv.me) {
+      html += raceTurnHtml(epv);
+      html += racePanelHtml(epv);
+    } else {
+      html += raceTurnHtml({ mode: "race", phase: st.phase, race: st.race, me: null });
+    }
   } else if (st.mode === "solo") {
     // El reloj de los 2 minutos vive en el HUD fijo (v7): en flujo era un
     // reloj gigante duplicado que empujaba el disco fuera de pantalla.
@@ -1609,8 +1748,10 @@ function renderHost() {
   // Tabla de puntos (v7): durante la partida SOLO en la pantalla principal
   // pura (anfitrión que no juega en esta pantalla). En la vista combinada
   // (anfitrión-jugador) y en la de jugador la tabla se comía media
-  // pantalla: su casa es la principal y la pantalla final.
-  if (st.phase !== "playing" || !session.playerToken) html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings, st.mode)}</div>`;
+  // pantalla: su casa es la principal y la pantalla final. En la carrera
+  // no hay tabla de puntos en ningún caso: mandan el tablero y las
+  // posiciones (v10).
+  if (st.mode !== "race" && (st.phase !== "playing" || !session.playerToken)) html += `<div class="card"><h2>Tabla de puntos</h2>${standingsTable(st.standings, st.mode)}</div>`;
   if (st.phase !== "finished") html += `<p class="center"><button class="linkish" id="btn-leave">Salir</button></p>`;
   app.innerHTML = html;
   const leave = document.getElementById("btn-leave");
@@ -1637,7 +1778,9 @@ function renderHost() {
   if (mn) mn.onclick = async () => { await api("/api/setMode", { code: session.code, hostToken: session.token, mode: "nojudge" }); fetchState(); };
   const ms = document.getElementById("btn-mode-solo");
   if (ms) ms.onclick = async () => { await api("/api/setMode", { code: session.code, hostToken: session.token, mode: "solo" }); fetchState(); };
-  if (session.playerToken) { wireQuiz(session.playerToken); wireMarathon(session.playerToken); }
+  const mr = document.getElementById("btn-mode-race");
+  if (mr) mr.onclick = async () => { await api("/api/setMode", { code: session.code, hostToken: session.token, mode: "race" }); fetchState(); };
+  if (session.playerToken) { wireQuiz(session.playerToken); wireRace(session.playerToken); }
   const hj = document.getElementById("btn-hostjoin");
   if (hj) hj.onclick = async () => {
     const name = document.getElementById("host-name").value.trim();
@@ -1703,7 +1846,7 @@ function tickUpdate() {
   const r = state.round;
   // Cuenta de exposición de 10 s: el número en sitio; al expirar, el cuerpo
   // del reto se oculta y se vacía (una sola vez, en la transición).
-  if (r && state.mode === "solo" && r.stage === "open") {
+  if (r && (state.mode === "solo" || state.mode === "race") && r.stage === "open") {
     const expired = soloExpired(r);
     const wrap = document.getElementById("exposure-wrap");
     if (wrap) {

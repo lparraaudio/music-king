@@ -46,7 +46,7 @@ body::before {
   content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
   background:
     linear-gradient(180deg, rgba(0, 0, 0, .50), rgba(0, 0, 0, .72) 55%, rgba(0, 0, 0, .86)),
-    url("/wave-bg.webp?v=20261217-8") center 22% / cover no-repeat;
+    url("/wave-bg.webp?v=20261217-11") center 22% / cover no-repeat;
   opacity: .62;
 }
 body:has(#app.in-game)::before { opacity: .13; }
@@ -166,6 +166,11 @@ tr.leader td:last-child { border-radius: 0 12px 12px 0; }
 .photo { width: 100%; aspect-ratio: 4 / 3; max-height: 30vh; object-fit: contain; border-radius: 20px; background: #000; border: 1px solid var(--line); box-shadow: 0 16px 36px rgba(0, 0, 0, .5); }
 .cat { text-align: center; font-size: 1.28rem; color: var(--accent); font-weight: 800; letter-spacing: .14em; text-shadow: 0 0 18px rgba(49, 191, 255, .35); }
 .instr { text-align: center; font-size: 1.35rem; margin: 6px 0; }
+/* Conteo de exposición del reto (los 10 s dentro de la tarjeta) también
+   grande (v9): sube para que no se pierda junto al nuevo reloj gigante
+   del HUD — ninguno de los dos contadores debe quedar «desaparecido». */
+#exposure-wrap { font-size: 1.6rem; }
+#exposure-num { font-size: 2.1rem; font-weight: 800; }
 /* (El reloj gigante en flujo, .big-timer, desapareció en la v7: el reloj
    de los 2 minutos vive SOLO en el HUD fijo de la esquina superior
    derecha. En flujo duplicaba al HUD y empujaba el disco fuera de la
@@ -230,8 +235,8 @@ tr.leader td:last-child { border-radius: 0 12px 12px 0; }
 
 /* HUD fijo (nota 2, precisión de Luis): el contador general SIEMPRE arriba
    a la derecha y los puntos propios SIEMPRE abajo a la izquierda, también
-   con el quiz abierto y aunque la página tuviera scroll. Pastillas chicas
-   que no estorban: pointer-events none — ningún toque pasa por ellas. */
+   con el quiz abierto y aunque la página tuviera scroll. Pastillas que no
+   estorban: pointer-events none — ningún toque pasa por ellas. */
 .hud {
   position: fixed; z-index: 60; pointer-events: none;
   font-size: .95rem; font-weight: 750; line-height: 1.25;
@@ -243,6 +248,71 @@ tr.leader td:last-child { border-radius: 0 12px 12px 0; }
 }
 .hud-tr { top: calc(8px + env(safe-area-inset-top)); right: 10px; }
 .hud-bl { bottom: calc(10px + env(safe-area-inset-bottom)); left: 10px; }
+/* Reloj general MUCHO más grande (v9, nota de Luis jugando la v8: «Se
+   necesita el contador de tiempo mucho mas grande — está casi
+   desaparecido»): la pastilla de la esquina superior derecha crece a
+   tipografía grande y gruesa, que se lea de un vistazo a un metro de
+   distancia, con fondo oscuro casi opaco y borde marcado para contrastar
+   sobre cualquier contenido. Hereda de .hud el position: fixed y el
+   pointer-events: none: NO ocupa espacio en la pila, no empuja nada y
+   no regresa el scroll (la regla de una pantalla de la v7 queda
+   intacta). Vale para los tres modos: el reloj de los 2:00 del timed,
+   las vidas + nº de pregunta del Maratón y el marcador de los duelos.
+   La pastilla de puntos (.hud-bl) NO cambia. */
+#hud-clock {
+  font-size: 2.6rem; font-weight: 800; line-height: 1.1;
+  padding: 10px 22px;
+  background: rgba(2, 10, 18, .94); border: 2px solid var(--line);
+  letter-spacing: .02em; text-shadow: 0 2px 10px rgba(0, 0, 0, .6);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, .5);
+}
+
+/* Carrera / Maratón grupal (v10): tablero de 30 casillas en la pantalla
+   principal y tira compacta de posiciones en los teléfonos. */
+.race-strip {
+  display: flex; flex-wrap: wrap; gap: 6px; justify-content: center;
+  margin: 8px 0 2px;
+}
+.race-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: .95rem; font-weight: 650; line-height: 1.2;
+  padding: 5px 10px; border-radius: 999px;
+  background: rgba(2, 10, 18, .85); border: 1px solid var(--line); color: #fff;
+}
+.race-chip.turn { border-color: var(--accent); box-shadow: 0 0 12px rgba(49, 191, 255, .45); }
+.race-dot { width: 12px; height: 12px; border-radius: 50%; flex: none; }
+.race-board {
+  display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-top: 8px;
+}
+.race-cell {
+  position: relative; min-height: 44px; border-radius: 10px;
+  background: rgba(255, 255, 255, .05); border: 1px solid var(--line);
+  padding: 4px; display: flex; flex-wrap: wrap; gap: 3px; align-content: flex-start;
+}
+.race-cell.goal { border-color: var(--accent); background: rgba(49, 191, 255, .14); }
+.race-cell-num { position: absolute; top: 2px; right: 6px; font-size: .68rem; color: var(--muted); font-weight: 700; }
+.race-token {
+  width: 20px; height: 20px; border-radius: 50%; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: .72rem; font-weight: 800; color: #04121f;
+  border: 1.5px solid rgba(255, 255, 255, .75);
+}
+/* Dado digital: botón enorme con el 🎲; al tocarlo gira (animación local)
+   mientras el servidor genera el número — el valor que manda es el suyo. */
+.dice-btn {
+  font-size: 4.6rem; line-height: 1; padding: 10px 26px;
+  border-radius: 24px; cursor: pointer;
+  background: rgba(49, 191, 255, .12); border: 2px solid var(--accent);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, .45);
+}
+.dice-btn.rolling { animation: dice-roll .55s ease-in-out infinite; }
+@keyframes dice-roll {
+  0% { transform: rotate(0deg) scale(1); }
+  25% { transform: rotate(-14deg) scale(1.08); }
+  50% { transform: rotate(10deg) scale(.96); }
+  75% { transform: rotate(-8deg) scale(1.05); }
+  100% { transform: rotate(0deg) scale(1); }
+}
 
 /* Pantalla de juego compacta (clase in-game que pone el cliente al jugar):
    cabecera y márgenes encogidos para que reto + disco + puntos + relojes
