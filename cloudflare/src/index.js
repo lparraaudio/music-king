@@ -344,7 +344,7 @@ export class RecordsHall {
 
 // ---------- Worker: enruta /api/* al Durable Object de la sala ----------
 
-const POST_ACTIONS = new Set(["join", "hostJoin", "judgeJoin", "setMode", "start", "playAgain", "buzz", "confirm", "answer", "closeSong"]);
+const POST_ACTIONS = new Set(["join", "hostJoin", "judgeJoin", "setMode", "start", "playAgain", "buzz", "confirm", "answer", "closeSong", "continueRound"]);
 
 function roomStub(env, code) {
   return env.ROOMS.get(env.ROOMS.idFromName(code));

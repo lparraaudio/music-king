@@ -53,7 +53,7 @@ export const MARATHON_LIVES = 3; // vidas del Quiz Maratón
 // y atorón eran de un cliente que nunca recibió las correcciones) y la app
 // se recarga sola UNA vez a la URL con ?v= nuevo. DEBE coincidir con el
 // CLIENT_VERSION de public/app.js y con los ?v= de public/index.html.
-export const SERVER_VERSION = "v20261217-6";
+export const SERVER_VERSION = "v20261217-7";
 
 // Preguntas del quiz del modo solo (timed) según la categoría del reto:
 // Escucha pregunta título y artista; Foto solo el artista; Letra solo el título.
@@ -152,7 +152,7 @@ function songPool() {
   return SONGS; // nivel único: siempre el catálogo completo
 }
 
-function pickSong(room) {
+function pickSong(room, opts = {}) {
   const pool = songPool();
   const poolIds = new Set(pool.map((s) => s.id));
   const seed = room.seedExclude || [];
@@ -176,6 +176,20 @@ function pickSong(room) {
   const want = room.nextLang || (randomInt(2) === 0 ? "en" : "es");
   let candidates = free.filter((s) => s.lang === want);
   if (!candidates.length) candidates = free;
+  // Defensa LETRA (v7): si el reto que se va a abrir es de letra, dentro de
+  // los candidatos del idioma que toca solo pueden salir canciones con
+  // línea servible (sin la marca noLyric y con la línea servida —
+  // lyricHard || lyric — dejando ≥3 palabras visibles y ≤60% tapado).
+  // Luis recibió una línea 100% tapada («▓▓, ▓▓») porque la línea guardada
+  // de esa canción ES el título repetido y la máscara lo cubre entero. Si
+  // el idioma que toca ya no tiene líneas servibles libres (catálogo casi
+  // agotado dentro de la partida), se sortea normal de ese idioma y
+  // startRound/startQuestion degradan la categoría a «escucha»: jamás una
+  // letra tapada, y ni el balance 50/50 ni la no-repetición se rompen.
+  if (opts.needLyric) {
+    const servableCandidates = candidates.filter((s) => !s.noLyric && servableLyric(lyricOf(s)));
+    if (servableCandidates.length) candidates = servableCandidates;
+  }
   const song = candidates[randomInt(candidates.length)];
   room.usedSongIds.push(song.id);
   room.nextLang = song.lang === "en" ? "es" : "en";
@@ -183,11 +197,14 @@ function pickSong(room) {
 }
 
 function startRound(room) {
-  const song = pickSong(room);
   const idx = room.mode === "solo" ? room.solo.songIndex : room.duel.songIndex;
+  const wanted = CATEGORIES[idx % CATEGORIES.length];
+  const song = pickSong(room, { needLyric: wanted === "letra" });
   room.round = {
     songId: song.id,
-    category: CATEGORIES[idx % CATEGORIES.length],
+    // Última defensa: si aun con el filtro del sorteo la línea no es
+    // servible (pool de letra agotado), el reto se sirve como ESCUCHA.
+    category: wanted === "letra" && (song.noLyric || !servableLyric(lyricOf(song))) ? "escucha" : wanted,
     stage: "open", // open | answer | rival | bench | done
     answererId: null,
     answererRole: null, // duel | rival | bench | solo
@@ -514,6 +531,22 @@ function playerStatus(room, p) {
 const lyricOf = (song) => song.lyricHard || song.lyric;
 const photoOf = (song) => song.photoHard || song.photo;
 
+// Servibilidad de una línea de LETRA ya enmascarada (v7): cuenta palabras
+// visibles (tokens sin ▓) y proporción tapada. Una línea es servible si
+// deja ≥3 palabras visibles y ≤60% tapado. La misma regla vive en
+// scripts/build-catalog.mjs (control duro al generar el catálogo) y en la
+// suite (chequeo permanente).
+function lyricStats(lyric) {
+  const toks = String(lyric || "").split(/\s+/).filter(Boolean);
+  let vis = 0, masked = 0;
+  for (const t of toks) { if (t.includes("▓")) masked++; else vis++; }
+  return { vis, ratio: toks.length ? masked / toks.length : 1 };
+}
+function servableLyric(lyric) {
+  const st = lyricStats(lyric);
+  return st.vis >= 3 && st.ratio <= 0.6;
+}
+
 export function publicState(room, role, requester) {
   const standings = [...room.players]
     .sort((a, b) => b.points - a.points)
@@ -587,6 +620,11 @@ export function publicState(room, role, requester) {
       category: room.round.category,
       stage: room.round.stage,
       answererId: room.round.answererId,
+      // Quién ganó el buzz de esta ronda (v7): NO es secreto — todos ven
+      // quién apretó — y las vistas de jugador lo necesitan para pintarse
+      // verde (ganador) o rojo (los demás) y para saber quién trae el
+      // botón «Continuar» en la pausa de duelos.
+      firstBuzzerId: room.round.firstBuzzerId != null ? room.round.firstBuzzerId : null,
       answererName: room.round.answererId ? (getPlayer(room, room.round.answererId) || {}).name || null : null,
       awarded: room.round.awarded,
       startedAt: room.round.startedAt,
@@ -722,9 +760,11 @@ function confirmSolo(room, body) {
 // (y racha); error o timeout de 10 s = −1 vida; el salto técnico de audio
 // no cuesta vida ni racha. A la tercera vida perdida, el maratón termina.
 function startQuestion(room) {
-  const song = pickSong(room);
   const idx = room.marathon.questionIndex;
-  const category = CATEGORIES[idx % CATEGORIES.length];
+  let category = CATEGORIES[idx % CATEGORIES.length];
+  const song = pickSong(room, { needLyric: category === "letra" });
+  // Última defensa (v7): pool de letra agotado -> la pregunta sale de escucha.
+  if (category === "letra" && (song.noLyric || !servableLyric(lyricOf(song)))) category = "escucha";
   const part = category === "letra" ? "title" : category === "foto" ? "artist" : randomInt(2) === 0 ? "title" : "artist";
   const built = buildOptions(song, [part]);
   const player = room.players[0];
@@ -1002,19 +1042,21 @@ export const actions = {
 
     const remaining = PARTS.filter((part) => !r.awarded[part]);
     if (room.mode === "nojudge") {
-      // Entre dos NO hay robo: la canción se cierra directo.
-      let announcement = "";
+      // Entre dos NO hay robo. PAUSA (v7, nota de Luis): la ronda queda
+      // resuelta en «done» — el que ganó el buzz en verde, el rival en
+      // rojo — pero NO avanza sola: espera el «Continuar» del jugador
+      // verde (acción continueRound). Salvaguardas anti-atoro: el
+      // anfitrión/juez conservan su closeSong de siempre, y también
+      // pueden disparar el mismo continueRound.
       if (scored === 0) {
         answerer.points = Math.max(0, answerer.points - 1);
         if (answerer.id === room.kingId || answerer.id === room.challengerId) {
           room.duel.duelPoints[answerer.id] = Math.max(0, (room.duel.duelPoints[answerer.id] || 0) - 1);
         }
-        announcement = `¡${answerer.name} apretó y no supo! Pierde 1 punto.`;
+        room.announcement = `¡${answerer.name} apretó y no supo! Pierde 1 punto.`;
       }
       r.stage = "done";
-      endSong(room);
-      if (announcement) room.announcement = announcement;
-      return { confirmed: true, scored, penalty: scored === 0 };
+      return { confirmed: true, scored, penalty: scored === 0, awaitingContinue: true };
     }
 
     // Modo con juez: se abre la siguiente ventana de robo.
@@ -1024,6 +1066,27 @@ export const actions = {
     r.answererId = null;
     r.answererRole = null;
     return { confirmed: true, scored };
+  },
+
+  // «Continuar» de la pausa de duelos (v7): tras la resolución de la ronda
+  // (stage "done" — calificación del juez o confirmación del rival, robos
+  // incluidos), la siguiente canción NO abre sola: la abre el toque del
+  // jugador que ganó el buzz (el de la pantalla verde). Salvaguarda
+  // anti-atoro: el anfitrión y el juez también pueden continuarla por esta
+  // vía (además de su closeSong de siempre). En el modo solo no aplica:
+  // ahí el avance es automático por diseño.
+  continueRound(room, body) {
+    if (room.mode === "solo") throw err("En el modo solo no hay pausa de continuar");
+    if (room.phase !== "playing" || !room.round) throw err("No hay canción en curso");
+    const r = room.round;
+    if (r.stage !== "done") throw err("La ronda todavía no se resuelve");
+    const p = authPlayer(room, body.token);
+    const byWinner = Boolean(p) && r.firstBuzzerId != null && p.id === r.firstBuzzerId;
+    if (!byWinner && !isHost(room, body.token) && !isJudge(room, body.token)) {
+      throw err("Solo quien ganó el buzz puede continuar");
+    }
+    endSong(room);
+    return { continued: true };
   },
 
   // Quiz Maratón: respuesta DIRECTA a la pregunta viva (sin disco ni buzz).
