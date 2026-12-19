@@ -9,7 +9,7 @@ const audio = document.getElementById("audio");
 // SERVER_VERSION del servidor (src/game.js): se suben juntos en cada
 // despliegue. Si el servidor anuncia otra versión, este cliente está viejo
 // (caché del teléfono) y la app se recarga sola una vez (checkServerVersion).
-const CLIENT_VERSION = "v20261217-12";
+const CLIENT_VERSION = "v20261217-13";
 
 // ---------- storage blindado ----------
 // TODO acceso a localStorage va envuelto en try/catch: un webview que lanza
@@ -65,7 +65,8 @@ let raceRolling = false; // el dado está girando (animación local mientras el 
 // Simplificación de la entrada (2026-12-16): el inicio son 3 botones enormes y
 // las secciones de grupo/juez se despliegan solo al tocarlos.
 let homeSection = null; // null | "group" | "judge"
-let quickPrevia = false; // pantalla previa simple del camino rápido individual
+// (La previa del Individual se eliminó en la v13: «🎮 Jugar solo» entra
+// DIRECTO a la partida — ver createSoloRoom/startQuickSolo.)
 // ---------- render por firma: la pantalla se CONSTRUYE solo si cambia ----------
 // El bug del parpadeo/brinco (2026-12-16, tras el rediseño): render()
 // reconstruía TODO el DOM (innerHTML completo) en CADA tick del polling
@@ -113,7 +114,6 @@ function screenSig() {
   const racek = race ? [race.turnId || "", race.stage || "", race.dice == null ? "-" : race.dice, (race.positions || []).map((p) => p.position).join(",")].join(":") : "";
   return [
     session.role,
-    quickPrevia ? "previa" : "",
     state.phase || "",
     state.mode || "",
     state.variant || "",
@@ -627,7 +627,6 @@ function restoreInputs(snap) {
 let nameStep = true;
 function renderHome(msg) {
   clearGradeFlash(); // al salir al inicio no queda ningún flash de calificación colgado
-  quickPrevia = false;
   const snap = captureInputs();
   if ((!savedName() || nameStep) && !msg) {
     // ----- Paso 1: el nombre, y nada más que el nombre -----
@@ -805,9 +804,13 @@ function disarmEntryWatchdog() { if (entryWatchdog) { clearTimeout(entryWatchdog
 function errMsg(e) { return e && e.message ? e.message : "error inesperado"; }
 
 // ---------- camino rápido Individual ----------
-// Crea la sala en cadena: crear → anotar al anfitrión como jugador → modo
-// solo. Con el nombre ya conocido (paso 1) se aterriza en la pantalla previa
-// de un botón. onStep avisa en qué paso va, para el progreso del botón.
+// Crea la sala en cadena y ARRANCA la partida en la misma cadena: crear →
+// anotar al anfitrión como jugador → modo solo → start. Desde la v13 NO
+// hay pantalla previa (Luis: «cuando deciden Individual, sale un menú que
+// solo dice 2 minutos; quítalo porque ya solo es una opción» — el Maratón
+// individual salió en la v10 y la previa quedó con un único botón): tocar
+// «🎮 Jugar solo» en los modos deja al jugador EN la primera ronda.
+// onStep avisa en qué paso va, para el progreso del botón.
 async function createSoloRoom(name, onStep) {
   // La cadena de entrada usa un timeout LARGO (30 s): su guardia visible es
   // el watchdog de 6 s («Esto está tardando demasiado» + Reintentar), que
@@ -823,6 +826,12 @@ async function createSoloRoom(name, onStep) {
   saveSession();
   if (onStep) onStep("mode");
   await api("/api/setMode", { code: out.code, hostToken: out.hostToken, mode: "solo" }, 30000);
+  // El arranque va AQUÍ, en la cadena (antes vivía en el botón de la
+  // previa): se pasan los ids de la partida inmediata anterior para no
+  // repetir canciones (nota 9) — el mecanismo de exclusión se alimenta
+  // igual que antes, solo que desde el toque de modos.
+  if (onStep) onStep("start");
+  await api("/api/start", { code: out.code, hostToken: out.hostToken, excludeIds: lastGameSongIds() }, 30000);
 }
 async function startQuickSolo(name) {
   const btn = document.getElementById("btn-quick-solo");
@@ -833,10 +842,10 @@ async function startQuickSolo(name) {
     await createSoloRoom(name, (step) => {
       if (step === "join") entryProgress(btn, "Anotándote…");
       if (step === "mode") entryProgress(btn, "Preparando…");
+      if (step === "start") entryProgress(btn, "Empezando…");
     });
     disarmEntryWatchdog();
     clearEntryError();
-    quickPrevia = true;
     state = null;
     startPolling();
   } catch (e) {
@@ -849,46 +858,10 @@ async function startQuickSolo(name) {
     entryDone(btn, "🎮 Jugar solo");
   }
 }
-// Pantalla previa: quién juega y el arranque del Individual — UN solo
-// botón grande (minimalista): «⏱️ 2 minutos», la partida contra el reloj.
-// El «🏃 Maratón» individual se quitó en la v10 por orden de Luis («Quita
-// esa opción en individual»): el Maratón ahora es la carrera grupal con
-// tablero y dado, y se elige al crear sala de grupo. Al empezar se pasan
-// los ids de la partida inmediata anterior para no repetir canciones
-// (nota 9).
-function renderPrevia() {
-  const name = (session && session.name) || savedName();
-  app.innerHTML = `
-    <h1>Music <span class="gold">King</span> 👑</h1>
-    <p class="sub">🎮 Individual</p>
-    ${entrySlotHtml()}
-    <div class="card center">
-      <p class="instr">Juegas como <b>${esc(name)}</b></p>
-      <p class="ask">¿Qué quieres jugar?</p>
-      <button class="green big-btn" id="btn-quick-start">⏱️ 2 minutos</button>
-    </div>
-    <p class="center"><button class="linkish" id="btn-quick-leave">Salir</button></p>`;
-  const startPreviaGame = async (btnId, label) => {
-    const btn = document.getElementById(btnId);
-    clearEntryError();
-    entryProgress(btn, "Preparando…");
-    armEntryWatchdog(btn, label);
-    try {
-      await api("/api/start", { code: session.code, hostToken: session.token, excludeIds: lastGameSongIds() }, 30000);
-      disarmEntryWatchdog();
-      clearEntryError();
-      quickPrevia = false;
-      fetchState();
-    } catch (e) {
-      disarmEntryWatchdog();
-      entryError("No se pudo empezar: " + errMsg(e));
-      entryDone(btn, label);
-    }
-  };
-  document.getElementById("btn-quick-start").onclick = () => startPreviaGame("btn-quick-start", "⏱️ 2 minutos");
-  document.getElementById("btn-quick-leave").onclick = () => { quickPrevia = false; session = null; saveSession(); clearInterval(pollTimer); audio.pause(); renderHome(); };
-  wireEntryRetry();
-}
+// (La pantalla previa del Individual se eliminó en la v13: el arranque
+// vive ahora en la cadena de createSoloRoom y «🎮 Jugar solo» entra
+// directo a la partida. El «🏃 Maratón» individual ya había salido
+// en la v10: el Maratón es la carrera grupal con tablero y dado.)
 
 // Salón de récords del modo solo (global, vive en el servidor). Se pide al
 // pintar la pantalla de modos Y la de fin de partida. La v4 capturaba el
@@ -1935,7 +1908,7 @@ function render() {
   }
   const prevScreen = lastScreenSig;
   renderNow();
-  lastFullSig = fullSig(); // se recalcula tras pintar: renderNow puede mover quickPrevia
+  lastFullSig = fullSig(); // se recalcula tras pintar
   lastScreenSig = screenSig();
   // Animación de entrada: solo cuando la PANTALLA cambia (navegación), no en
   // cada tick del polling ni en cambios menores de UI dentro de la pantalla.
@@ -1949,12 +1922,6 @@ function renderNow() {
   const snap = captureInputs();
   if (!session) { renderHome(); restoreInputs(snap); return; }
   if (!state) { app.innerHTML = "<h1>Music <span class='gold'>King</span> 👑</h1><p class='sub'>Cargando…</p>"; return; }
-  // Camino rápido: mientras la sala siga en lobby se muestra la previa de un
-  // solo botón, no el lobby completo de grupo.
-  if (quickPrevia) {
-    if (session.role === "host" && state.phase === "lobby") { renderPrevia(); restoreInputs(snap); return; }
-    quickPrevia = false;
-  }
   if (session.role === "host") renderHost();
   else if (session.role === "judge") renderJudge();
   else renderPlayer();
